@@ -1028,6 +1028,61 @@ class _TokenSaver:
         except Exception as e:
             log.warning("tuya token: %s", e)
 
+def tuya_failed(e):
+    """Сбой облака Tuya: сбросить менеджер (иначе он держит испорченный токен); если вход слетел — один раз сказать."""
+    global _tuya
+    _tuya = None
+    if any(x in str(e) for x in ("sign invalid", "token", "1010", "1004")) and not live.get("tuya_auth_warned"):
+        live["tuya_auth_warned"] = True
+        send("⚠️ <b>Вход в Tuya устарел</b>\n<i>Климат и бойлер через облако не обновляются. Отправьте /tuya — "
+             "пришлю QR-код, отсканируйте его в Smart Life</i>", KB_NONE, silent=True)
+
+def tuya_relogin():
+    """/tuya: новый вход по QR (код уходит в Telegram), сохранить токен и перезапустить подписку."""
+    global _tuya
+    try:
+        from tuya_sharing import LoginControl
+        import qrcode
+        from qrcode.image.pure import PyPNGImage
+        uc = load_json(TUYA_TOKEN, {}).get("user_code")
+        if not uc:
+            tg_send("⚠️ <i>Нет User Code — запустите на Pi: tuya_login.py &lt;User Code&gt;</i>", KB_NONE, silent=True); return
+        cid, lc = "HA_3y9q4ak7g4ephrvke", LoginControl()
+        r = lc.qr_code(cid, "haauthorize", uc)
+        if not r.get("success"): raise RuntimeError(r.get("msg"))
+        tok = r["result"]["qrcode"]
+        buf = io.BytesIO(); qrcode.make(f"tuyaSmart--qrLogin?token={tok}", image_factory=PyPNGImage, box_size=12).save(buf)
+        tg_photo(buf.getvalue(), "🔑 <b>Вход в Tuya</b>\nОтсканируйте в Smart Life: «Я» → сканер вверху → подтвердить. "
+                 "Код действует ~5 мин.", KB_NONE)
+        for _ in range(100):
+            ok, info = lc.login_result(tok, cid, uc)
+            if ok: break
+            time.sleep(3)
+        else:
+            tg_send("⏱ <i>QR-код не отсканирован — отправьте /tuya ещё раз</i>", KB_NONE, silent=True); return
+        data = {"user_code": uc, "terminal_id": info["terminal_id"], "endpoint": info["endpoint"],
+                "token": {k: info[k] for k in ("t", "uid", "expire_time", "access_token", "refresh_token")}}
+        with open(os.open(TUYA_TOKEN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f: json.dump(data, f)
+        with tuya_lock:
+            if _tuya and getattr(_tuya, "mq", None):
+                try: _tuya.mq.stop()
+                except Exception: pass
+            _tuya = None
+        live.pop("tuya_auth_warned", None)
+        th = live.get("climate_thread")
+        if th and th.is_alive():                                     # поток жив — переподписываемся сразу
+            with tuya_lock:
+                m = tuya_mgr(); m.update_device_cache()
+                for d in m.device_map.values(): d.set_up = True
+                m.refresh_mq(); m.mq.add_message_listener(_on_mq)
+        else:
+            live["climate_thread"] = threading.Thread(target=climate_loop, daemon=True); live["climate_thread"].start()
+        log.info("tuya: новый вход выполнен")
+        tg_send("✅ <b>Вход в Tuya выполнен</b>\n<i>Климат и бойлер снова обновляются</i>", KB_NONE, silent=True)
+    except Exception as e:
+        log.warning("tuya relogin: %s %s", type(e).__name__, e)
+        tg_send(f"⚠️ <i>Не удалось войти в Tuya: {html.escape(str(e))[:200]}</i>", KB_NONE, silent=True)
+
 def tuya_mgr():
     """Один на весь бот менеджер облака Tuya (под tuya_lock)."""
     global _tuya
@@ -1063,10 +1118,11 @@ def climate_loop():
                 for d in m.device_map.values(): d.set_up = True
                 m.refresh_mq()
                 m.mq.add_message_listener(_on_mq)
-            log.info("tuya: подписка на датчики включена")
+            log.info("tuya: подписка на датчики включена"); live.pop("tuya_auth_warned", None)
             break                                       # SharingMQ сам переподключается
         except Exception as e:
             log.warning("tuya mq start: %s %s", type(e).__name__, e)
+            tuya_failed(e)
             time.sleep(300)
     while True:                                         # история для стрелок и графиков — раз в 10 мин
         try:
@@ -1105,6 +1161,7 @@ def climate_read():
             devs = list(m.device_map.values())
         except Exception as e:
             log.warning("tuya cloud: %s %s", type(e).__name__, e)
+            tuya_failed(e)
             return None
     out = []
     for d in devs:
@@ -1735,6 +1792,8 @@ def handle_update(u):
         tg_send(r[2] if r else inv_down_text(), KB_REFRESH if r or live.get("inv_off") else KB_INV_DOWN, silent=True)
     elif cmd == "/report":
         tg_send(report("day"), KB_REPORT, silent=True)
+    elif cmd == "/tuya":
+        threading.Thread(target=tuya_relogin, daemon=True).start()
     elif cmd == "/clean":
         lst = [x for x in load_json(MSGS_FILE, []) if time.time() - x[1] < 47.5 * 3600]
         nq, ne = sum(1 for x in lst if x[2] != "event"), sum(1 for x in lst if x[2] == "event")
@@ -1764,6 +1823,7 @@ def updates_loop():
                                                   {"command": "climate", "description": "Температура и влажность"},
                                                   {"command": "finance", "description": "Деньги за свет: квартира и бойлер"},
                                                   {"command": "clean", "description": "Очистить чат"},
+                                                  {"command": "tuya", "description": "Войти в Tuya заново (QR)"},
                                                   {"command": "report", "description": "Отчёт за день или неделю"},
                                                   {"command": "logs", "description": "Последние строки лога"},
                                                   {"command": "restart", "description": "Перезапустить бота"}]))
@@ -1842,7 +1902,8 @@ def main():
     threading.Thread(target=updates_loop, daemon=True).start()
     if HEARTBEAT_URL: threading.Thread(target=heartbeat_loop, daemon=True).start()
     if BOILER_ID: threading.Thread(target=boiler_loop, daemon=True).start()
-    if os.path.exists(TUYA_TOKEN): threading.Thread(target=climate_loop, daemon=True).start()
+    if os.path.exists(TUYA_TOKEN):
+        live["climate_thread"] = threading.Thread(target=climate_loop, daemon=True); live["climate_thread"].start()
 
     while True:
         t0 = time.time()
