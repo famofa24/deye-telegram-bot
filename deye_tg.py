@@ -383,6 +383,7 @@ def yasno_refresh(force=False):
         for a, b in sorted(ev):                       # склеиваем 22–24 + 00–02 в одно окно
             if merged and a <= merged[-1][1]: merged[-1][1] = max(b, merged[-1][1])
             else: merged.append([a, b])
+        sched["tomorrow_known"] = bool((g.get("tomorrow") or {}).get("date"))
         today = g.get("today") or {}
         slots = merge([s["start"], s["end"]] for s in today.get("slots", []) if s.get("type") == "Definite")
         prev, changed = sched.get("today"), None
@@ -465,36 +466,33 @@ def day_windows(day):
     return [(max(s, a), min(e, b)) for s, e in sched["events"] if s < b and e > a]
 
 def schedule_text():
-    """/schedule: график ЯСНО на сегодня и завтра — окна, сколько часов без света, полоса суток."""
+    """/schedule: график ЯСНО — главное крупно («сейчас без света до …») и окна на сегодня и завтра."""
     if not YASNO_GROUP: return "📅 <i>График не настроен: YASNO_GROUP в .env</i>"
     ch = yasno_refresh(force=True)
     if ch: send(sched_change_text(*ch))                           # изменение не теряем — уведомим как обычно
     t = time.time()
-    out = [f'📅 <b>График отключений</b> · черга {YASNO_GROUP} · {tts(t)}']
-    for d, label in ((now().date(), "Сегодня"), (now().date() + timedelta(days=1), "Завтра")):
-        wins = day_windows(d)
-        if not wins:
-            known = any(datetime.fromtimestamp(e, TZ).date() >= d for _, e in sched["events"]) or d == now().date()
-            out.append(f"\n<b>{label}, {d.day} {MONTHS_GEN[d.month - 1]}</b>\n" +
-                       ("✅ <i>Отключений нет</i>" if known else "<i>График ещё не опубликован</i>"))
-            continue
-        lines = []
-        for a, b in wins:
-            span = f"{datetime.fromtimestamp(a, TZ):%H:%M}–{datetime.fromtimestamp(b, TZ):%H:%M}"
-            if b <= t: lines.append(f"▫️ <s>{span}</s> <i>прошло</i>")
-            elif a <= t: lines.append(f"🔴 <b>{span}</b> · <i>сейчас, свет {rel(b)}</i>")
-            else: lines.append(f"⚫️ <b>{span}</b> · <i>{rel(a)}</i>")
-        hours = sum(b - a for a, b in wins) / 3600
+    out = [f"📅 <b>График отключений</b> · черга {YASNO_GROUP}"]
+    for i, (d, label) in enumerate(((now().date(), "Сегодня"), (now().date() + timedelta(days=1), "Завтра"))):
         d0 = datetime.combine(d, dtime(0), tzinfo=TZ).timestamp()
-        cells = "".join("█" if any(a < d0 + (h + 1) * 3600 and b > d0 + h * 3600 for a, b in wins) else "·" for h in range(24))
-        bar = "00     06     12     18  24\n" + " ".join(cells[i:i + 6] for i in range(0, 24, 6))
-        if d == now().date():
-            k = now().hour; mark = [" "] * 27; mark[k + k // 6] = "▲"; bar += "\n" + "".join(mark).rstrip()
-        out.append(f"\n<b>{label}, {d.day} {MONTHS_GEN[d.month - 1]}</b> · без света {dur(hours)}")
+        hm_ = lambda x: "24:00" if x - d0 >= 86400 else f"{datetime.fromtimestamp(x, TZ):%H:%M}"
+        wins = day_windows(d)
+        out.append(f"\n📆 <b>{label}</b> · {d.day} {MONTHS_GEN[d.month - 1]}")
+        if i == 0:                                                 # главное — крупно
+            cur = next(((a, b) for a, b in wins if a <= t < b), None)
+            nxt = next(((a, b) for a, b in wins if a > t), None)
+            out.append(f"🔴 <b>Сейчас без света</b> до <b>{hm_(cur[1])}</b>" if cur else
+                       f"🟢 <b>Сейчас свет есть</b> · отключение в <b>{hm_(nxt[0])}</b>" if nxt else
+                       "🟢 <b>Отключений больше нет</b>")
+        if not wins:
+            known = i == 0 or sched.get("tomorrow_known") or any(st_ >= d0 for st_, _ in sched["events"])
+            out.append("✅ <i>Отключений нет</i>" if known else "<i>График ещё не опубликован</i>")
+            continue
+        lines = [("▫️ <s>" if b <= t else "🔴 <b>" if a <= t else "⚫️ ") + f"{hm_(a)}–{hm_(b)}" +
+                 ("</s>" if b <= t else "</b>" if a <= t else "") for a, b in wins]
+        lines.append(f"⏱ Всего без света: <b>{dur(sum(b - a for a, b in wins) / 3600)}</b>")
         out.append(quote(lines))
-        out.append(f"<pre>{bar}</pre>")
     out += notes()
-    out.append(f'<i>█ — без света по графику · ▲ — сейчас</i> · <a href="{YASNO_LINK}">ЯСНО</a>')
+    out.append(f'<i>обновлено {tts(t)}</i> · <a href="{YASNO_LINK}">ЯСНО</a>')
     return "\n".join(out)
 
 def timeline():
