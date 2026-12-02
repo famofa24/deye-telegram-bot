@@ -464,6 +464,39 @@ def day_windows(day):
     b = datetime.combine(day + timedelta(days=1), dtime(0), tzinfo=TZ).timestamp()
     return [(max(s, a), min(e, b)) for s, e in sched["events"] if s < b and e > a]
 
+def schedule_text():
+    """/schedule: график ЯСНО на сегодня и завтра — окна, сколько часов без света, полоса суток."""
+    if not YASNO_GROUP: return "📅 <i>График не настроен: YASNO_GROUP в .env</i>"
+    ch = yasno_refresh(force=True)
+    if ch: send(sched_change_text(*ch))                           # изменение не теряем — уведомим как обычно
+    t = time.time()
+    out = [f'📅 <b>График отключений</b> · черга {YASNO_GROUP} · {tts(t)}']
+    for d, label in ((now().date(), "Сегодня"), (now().date() + timedelta(days=1), "Завтра")):
+        wins = day_windows(d)
+        if not wins:
+            known = any(datetime.fromtimestamp(e, TZ).date() >= d for _, e in sched["events"]) or d == now().date()
+            out.append(f"\n<b>{label}, {d.day} {MONTHS_GEN[d.month - 1]}</b>\n" +
+                       ("✅ <i>Отключений нет</i>" if known else "<i>График ещё не опубликован</i>"))
+            continue
+        lines = []
+        for a, b in wins:
+            span = f"{datetime.fromtimestamp(a, TZ):%H:%M}–{datetime.fromtimestamp(b, TZ):%H:%M}"
+            if b <= t: lines.append(f"▫️ <s>{span}</s> <i>прошло</i>")
+            elif a <= t: lines.append(f"🔴 <b>{span}</b> · <i>сейчас, свет {rel(b)}</i>")
+            else: lines.append(f"⚫️ <b>{span}</b> · <i>{rel(a)}</i>")
+        hours = sum(b - a for a, b in wins) / 3600
+        d0 = datetime.combine(d, dtime(0), tzinfo=TZ).timestamp()
+        cells = "".join("█" if any(a < d0 + (h + 1) * 3600 and b > d0 + h * 3600 for a, b in wins) else "·" for h in range(24))
+        bar = "00     06     12     18  24\n" + " ".join(cells[i:i + 6] for i in range(0, 24, 6))
+        if d == now().date():
+            k = now().hour; mark = [" "] * 27; mark[k + k // 6] = "▲"; bar += "\n" + "".join(mark).rstrip()
+        out.append(f"\n<b>{label}, {d.day} {MONTHS_GEN[d.month - 1]}</b> · без света {dur(hours)}")
+        out.append(quote(lines))
+        out.append(f"<pre>{bar}</pre>")
+    out += notes()
+    out.append(f'<i>█ — без света по графику · ▲ — сейчас</i> · <a href="{YASNO_LINK}">ЯСНО</a>')
+    return "\n".join(out)
+
 def timeline():
     """Окна отключений текстом: прошедшие зачёркнуты, текущее или ближайшее — жирным."""
     if not (SHOW_TIMELINE and YASNO_GROUP and sched["events"]): return []
@@ -1393,6 +1426,7 @@ KB_CLEAN = json.dumps({"inline_keyboard": [[{"text": "🧹 Запросы и о�
                                               {"text": "🗑 Всё", "callback_data": "cla"}],
                                              [{"text": "Отмена", "callback_data": "cln"}]]})
 KB_INV_DOWN = kbs(("🔌 Это я выключил", "invoff"), ("📊 Статус", "now"))
+KB_SCHED = kbs(("🔄 Обновить", "sch"), ("📊 Статус", "now"))
 KB_NONE = json.dumps({"inline_keyboard": []})
 KB_GRAPH = json.dumps({"inline_keyboard": [[{"text": "📈 Сутки", "callback_data": "g24"},
                                              {"text": "📈 7 дней", "callback_data": "g168"}]]})
@@ -1742,6 +1776,9 @@ def handle_update(u):
         if data == "cl":
             tg("answerCallbackQuery", callback_query_id=cq["id"], text="Спрашиваю датчики…")
             edit(msg["message_id"], climate_text(), KB_CLIMATE); return
+        if data == "sch":
+            tg("answerCallbackQuery", callback_query_id=cq["id"], text="Обновляю график…")
+            edit(msg["message_id"], schedule_text(), KB_SCHED); return
         if data == "invoff":
             live["inv_off"] = time.time()
             tg("answerCallbackQuery", callback_query_id=cq["id"], text="Понял, не беспокою")
@@ -1792,6 +1829,8 @@ def handle_update(u):
         tg_send(r[2] if r else inv_down_text(), KB_REFRESH if r or live.get("inv_off") else KB_INV_DOWN, silent=True)
     elif cmd == "/report":
         tg_send(report("day"), KB_REPORT, silent=True)
+    elif cmd == "/schedule":
+        tg_send(schedule_text(), KB_SCHED, silent=True)
     elif cmd == "/tuya":
         threading.Thread(target=tuya_relogin, daemon=True).start()
     elif cmd == "/clean":
@@ -1824,6 +1863,7 @@ def updates_loop():
                                                   {"command": "finance", "description": "Деньги за свет: квартира и бойлер"},
                                                   {"command": "clean", "description": "Очистить чат"},
                                                   {"command": "tuya", "description": "Войти в Tuya заново (QR)"},
+                                                  {"command": "schedule", "description": "График отключений на сегодня и завтра"},
                                                   {"command": "report", "description": "Отчёт за день или неделю"},
                                                   {"command": "logs", "description": "Последние строки лога"},
                                                   {"command": "restart", "description": "Перезапустить бота"}]))
