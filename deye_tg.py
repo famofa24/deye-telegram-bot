@@ -534,8 +534,12 @@ def timeline():
     if SHOW_TIMELINE and YASNO_GROUP and emergency():
         c = sched.get("cancelled") or {}
         if c.get("slots") and c.get("date", "")[:10] == f"{now().date():%Y-%m-%d}":
-            return ["🗓 Сегодня без света: " + ", ".join(f"{hhmm(a)}–{hhmm(b)}" for a, b in c["slots"]) +
-                    " · <i>по графику, сейчас не действует</i>"]
+            d0 = datetime.combine(now().date(), dtime(0), tzinfo=TZ).timestamp(); t = time.time()
+            wins = [(d0 + a * 60, d0 + b * 60) for a, b in c["slots"]]
+            nxt = next((w for w in wins if w[1] > t), None)          # текущее или ближайшее — жирным
+            parts = [f"<s>{hhmm(a)}–{hhmm(b)}</s>" if e <= t else f"<b>{hhmm(a)}–{hhmm(b)}</b>" if (s_, e) == nxt
+                     else f"{hhmm(a)}–{hhmm(b)}" for (a, b), (s_, e) in zip(c["slots"], wins)]
+            return ["🗓 Сегодня без света: " + ", ".join(parts)]
         return []
     if not (SHOW_TIMELINE and YASNO_GROUP and sched["events"]): return []
     t, out = time.time(), []
