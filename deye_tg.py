@@ -395,6 +395,11 @@ def yasno_refresh(force=False):
                 changed = ("back", [], slots)
             elif not now_em and prev.get("slots") != slots:
                 changed = ("slots", prev.get("slots") or [], slots)
+        if now_em:                                    # во время аварийных ЯСНО не отдаёт окна — помним отменённые
+            if changed and changed[0] == "emergency" and changed[1]:
+                sched["cancelled"] = {"date": today.get("date"), "slots": changed[1]}
+        else:
+            sched.pop("cancelled", None)
         sched.update(events=merged, status=today.get("status"), ok_at=time.time(),
                      status_tomorrow=(g.get("tomorrow") or {}).get("status"), updated=g.get("updatedOn"),
                      today={"date": today.get("date"), "slots": slots})
@@ -424,7 +429,7 @@ def current_outage(t, tol=1800):                       # ±30 мин: отклю
 def notes():
     out = []
     if sched["status"] == "EmergencyShutdowns":
-        out.append("🟠 <b>Графика нет — аварийные отключения</b>")
+        out.append("🟠 <b>График не действует</b> — аварийные отключения")
     if YASNO_GROUP and time.time() - sched["ok_at"] > 6 * 3600:
         out.append("<i>⚠️ График не обновлялся больше 6 ч</i>")
     return out
@@ -437,7 +442,7 @@ def cal(): return f'<a href="{YASNO_LINK}">📅</a>'    # 📅 — ссылка 
 
 def next_line(t):
     n = next_outage(t)
-    if not n and emergency(): return None, f"{cal()} <i>Графика нет — аварийные отключения</i>"
+    if not n and emergency(): return None, "🟠 <b>График не действует</b> — аварийные отключения"
     if not n: return None, f"{cal()} <i>По графику отключений больше нет</i>"
     return n, f"{cal()} Отключение <b>{tt(n[0])}–{tt(n[1], 't')}</b> · {rel(n[0])}"
 
@@ -469,6 +474,7 @@ def outage_forecast(soc, disch_w):
         fc.append(f"⏳ Хватит на <b>{dur(h)}</b> · до {MIN_SOC}% при {pw(disch_w)}")
     if not YASNO_GROUP: return fc, verd
     cur = current_outage(t)
+    if not cur and emergency(): return fc, notes()                 # строку «график не действует» даст notes()
     if not cur: return fc + [f"{cal()} <i>Отключение не по графику</i>"], notes()
     fc.append(f"{cal()} Свет по графику в <b>{tt(cur[1])}</b> · {rel(cur[1])}")
     if disch_w >= 50:
@@ -491,8 +497,11 @@ def schedule_text():
     t = time.time()
     out = [f"📅 <b>График отключений</b> · черга {YASNO_GROUP}"]
     if emergency(0) and (emergency(1) or not sched.get("tomorrow_known")):    # графика нет — коротко
-        out.append(quote(["Сегодня: 🟠 <b>графика нет</b> — аварийные отключения"] +
-                         (["Завтра: 🟠 <b>графика нет</b>"] if emergency(1) else ["Завтра: <i>график ещё не опубликован</i>"])))
+        c = sched.get("cancelled") or {}
+        was = (["По графику было: " + ", ".join(f"{hhmm(x)}–{hhmm(y)}" for x, y in c["slots"])]
+               if c.get("slots") and c.get("date", "")[:10] == f"{now().date():%Y-%m-%d}" else [])
+        out.append(quote(["Сегодня: 🟠 <b>график не действует</b> — аварийные отключения"] + was +
+                         (["Завтра: 🟠 <b>график не действует</b>"] if emergency(1) else ["Завтра: <i>график ещё не опубликован</i>"])))
         out.append(f"<i>Напишу, когда график вернётся · {yasno_upd()}</i>")
         return "\n".join(out)
     for i, (d, label) in enumerate(((now().date(), "Сегодня"), (now().date() + timedelta(days=1), "Завтра"))):
@@ -501,7 +510,7 @@ def schedule_text():
         wins = day_windows(d)
         out.append(f"\n📆 <b>{label}</b> · {d.day} {MONTHS_GEN[d.month - 1]}")
         if emergency(i):
-            out.append(quote(["🟠 <b>Графика нет — аварийные отключения</b>"])); continue
+            out.append(quote(["🟠 <b>График не действует</b> — аварийные отключения"])); continue
         if i == 0:                                                 # главное — крупно
             cur = next(((a, b) for a, b in wins if a <= t < b), None)
             nxt = next(((a, b) for a, b in wins if a > t), None)
@@ -522,6 +531,12 @@ def schedule_text():
 
 def timeline():
     """Окна отключений текстом: прошедшие зачёркнуты, текущее или ближайшее — жирным."""
+    if SHOW_TIMELINE and YASNO_GROUP and emergency():
+        c = sched.get("cancelled") or {}
+        if c.get("slots") and c.get("date", "")[:10] == f"{now().date():%Y-%m-%d}":
+            return ["🗓 Сегодня без света: " + ", ".join(f"{hhmm(a)}–{hhmm(b)}" for a, b in c["slots"]) +
+                    " · <i>по графику, сейчас не действует</i>"]
+        return []
     if not (SHOW_TIMELINE and YASNO_GROUP and sched["events"]): return []
     t, out = time.time(), []
     nxt = next((e for e in sched["events"] if e[1] > t), None)
@@ -1594,7 +1609,7 @@ def sched_change_text(kind, old, new):
     fmt = lambda sl: ", ".join(f"{hhmm(a)}–{hhmm(b)}" for a, b in sl) or "отключений нет"
     t = time.time()
     if kind == "emergency":
-        card = ["🟠 <b>Графика нет — аварийные отключения</b>"] + ([f"Было по графику: <s>{fmt(old)}</s>"] if old else [])
+        card = ["🟠 <b>График не действует</b> — аварийные отключения"] + ([f"Было по графику: <s>{fmt(old)}</s>"] if old else [])
         return "\n".join([f"📅 <b>График на сегодня</b> · {tt(t)}", quote(card),
                           f"<i>Напишу, когда график вернётся · {yasno_upd()}</i>"])
     if kind == "back":
