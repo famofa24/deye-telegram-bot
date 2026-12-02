@@ -625,7 +625,10 @@ def details(d, load=False, pv=False, boiler=True):
     return [fold(lines)]
 
 def assemble(head, card, fc, verd, d, **det):
-    return "\n".join(head + [quote(card)] + fc + verd + timeline() + details(d, **det))
+    seen, tail = set(), []
+    for x in fc + verd + timeline():                               # одна и та же строка — только один раз
+        if x not in seen: seen.add(x); tail.append(x)
+    return "\n".join(head + [quote(card)] + tail + details(d, **det))
 
 # ================= история =================
 def db():
