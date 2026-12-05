@@ -1526,9 +1526,9 @@ def clean_chat(everything):
     log.info("/clean: удалено %s сообщений (%s)", done, "всё" if everything else "запросы")
     return done
 
-def tg_send(text, keyboard=KB_NOW, effect=None, silent=False, kind="query"):
+def tg_send(text, keyboard=KB_NOW, effect=None, silent=False, kind="query", chat=None):
     """sendMessage с HTML. Если Telegram что-то отверг — упрощаем: без эффекта/языка у <pre>, потом текстом."""
-    base = dict(chat_id=TG_CHAT, reply_markup=keyboard, link_preview_options=NO_PREVIEW)
+    base = dict(chat_id=chat or TG_CHAT, reply_markup=keyboard, link_preview_options=NO_PREVIEW)
     if silent: base["disable_notification"] = "true"
     tries = [dict(text=text, parse_mode="HTML", **({"message_effect_id": effect} if effect and EFFECTS else {})),
              dict(text=PRE_LANG.sub("<pre><code>", text), parse_mode="HTML"),
@@ -1536,7 +1536,7 @@ def tg_send(text, keyboard=KB_NOW, effect=None, silent=False, kind="query"):
     for i, extra in enumerate(tries):
         try:
             mid = tg("sendMessage", **base, **extra)["message_id"]
-            remember(mid, kind)
+            if not chat: remember(mid, kind)
             return mid
         except urllib.error.HTTPError as e:
             if e.code != 400 or i == len(tries) - 1: raise
@@ -1578,10 +1578,10 @@ def send(text, keyboard=KB_NOW, effect=None, silent=False):
     outbox.append((time.time(), text, keyboard, effect, silent))
     return flush()
 
-def edit(mid, text, keyboard=KB_NOW):
+def edit(mid, text, keyboard=KB_NOW, chat=None):
     for t in (text, PRE_LANG.sub("<pre><code>", text)):
         try:
-            tg("editMessageText", chat_id=TG_CHAT, message_id=mid, text=t, parse_mode="HTML",
+            tg("editMessageText", chat_id=chat or TG_CHAT, message_id=mid, text=t, parse_mode="HTML",
                reply_markup=keyboard, link_preview_options=NO_PREVIEW)
             return True
         except urllib.error.HTTPError as e:
@@ -1816,12 +1816,94 @@ def send_graph(hours):
     if png: tg_photo(png, cap)
     else: tg_send(cap, KB_NOW, silent=True)
 
+# --- зрители: только /status (жена, родные) — добавляет владелец кнопкой ---
+VIEWERS_FILE = os.path.join(os.path.dirname(STATE_FILE) or ".", "viewers.json")
+KB_VIEW = kbs(("🔄 Обновить", "vrf"))
+KB_VIEW_REPLY = json.dumps({"keyboard": [[{"text": "📊 Статус"}]], "resize_keyboard": True, "is_persistent": True})
+
+def viewers(): return load_json(VIEWERS_FILE, {})
+
+def viewer_status(chat):
+    r = live_status()
+    return r[2] if r else inv_down_text()
+
+def handle_viewer(u):
+    """Сообщения не от владельца: зрителю — статус, остальным — запрос доступа владельцу."""
+    if "callback_query" in u:
+        cq = u["callback_query"]; msg = cq.get("message") or {}; chat = str(msg.get("chat", {}).get("id"))
+        if chat in viewers() and cq.get("data") == "vrf":
+            tg("answerCallbackQuery", callback_query_id=cq["id"], text="Обновляю…")
+            edit(msg["message_id"], viewer_status(chat), KB_VIEW, chat=chat)
+        else:
+            tg("answerCallbackQuery", callback_query_id=cq["id"])
+        return
+    m = u.get("message") or {}
+    chat, frm = str(m.get("chat", {}).get("id")), m.get("from") or {}
+    if m.get("chat", {}).get("type") != "private": return
+    text = (m.get("text") or "").split("@")[0].strip()
+    if chat in viewers():
+        if text == "/start":
+            tg_send("👋 <b>Привет!</b>\nКнопка <b>📊 Статус</b> внизу покажет, есть ли свет и сколько заряда в батарее.",
+                    KB_VIEW_REPLY, silent=True, chat=chat)
+        if text in ("/start", "/status", "📊 Статус"):
+            tg_send(viewer_status(chat), KB_VIEW, silent=True, chat=chat)
+        return
+    if text == "/start":
+        name = html.escape(" ".join(x for x in (frm.get("first_name"), frm.get("last_name")) if x) or "без имени")
+        nick = f" (@{html.escape(frm['username'])})" if frm.get("username") else ""
+        tg_send(f"👤 <b>Хочет смотреть статус:</b> {name}{nick}\n<i>Доступ только к /status — без настроек и финансов</i>",
+                kbs(("✅ Дать просмотр", f"va:{chat}"), ("❌ Отклонить", f"vd:{chat}")))
+        live.setdefault("vreq", {})[chat] = name
+        tg_send("⏳ Запрос отправлен владельцу бота. Как только он подтвердит — появится кнопка «📊 Статус».",
+                KB_NONE, silent=True, chat=chat)
+
+def viewers_text():
+    v = viewers()
+    if not v: return "👥 <b>Зрители</b>\n<i>Пока никого. Пусть человек откроет бота и нажмёт «Старт» — придёт запрос.</i>", KB_NONE
+    rows = [[{"text": f"❌ Убрать: {info.get('name', cid)}", "callback_data": f"vr:{cid}"}] for cid, info in v.items()]
+    return ("👥 <b>Зрители</b> · только /status\n" + "\n".join(f"• {html.escape(info.get('name', cid))}" for cid, info in v.items()),
+            json.dumps({"inline_keyboard": rows}))
+
+def viewer_admin(data, cq, msg):
+    """Кнопки владельца: va — дать доступ, vd — отклонить, vr — убрать."""
+    kind, cid = data.split(":", 1)
+    v = viewers()
+    if kind == "va":
+        name = live.get("vreq", {}).get(cid, cid)
+        v[cid] = {"name": html.unescape(name), "since": int(time.time())}
+        with open(VIEWERS_FILE, "w") as f: json.dump(v, f, ensure_ascii=False)
+        try: tg("setMyCommands", commands=json.dumps([{"command": "status", "description": "Есть ли свет и заряд батареи"}]),
+                scope=json.dumps({"type": "chat", "chat_id": int(cid)}))
+        except Exception as e: log.warning("viewer commands: %s", e)
+        tg_send("✅ <b>Доступ открыт!</b>\nНажмите <b>📊 Статус</b> внизу, чтобы посмотреть, есть ли свет и сколько заряда.",
+                KB_VIEW_REPLY, chat=cid)
+        tg("answerCallbackQuery", callback_query_id=cq["id"], text="Доступ выдан")
+        edit(msg["message_id"], f"✅ <b>Просмотр выдан:</b> {html.escape(v[cid]['name'])}\n<i>Управление — /viewers</i>", KB_NONE)
+    elif kind == "vd":
+        tg("answerCallbackQuery", callback_query_id=cq["id"], text="Отклонено")
+        edit(msg["message_id"], "❌ <i>Запрос отклонён</i>", KB_NONE)
+    elif kind == "vr" and cid in v:
+        name = v.pop(cid).get("name", cid)
+        with open(VIEWERS_FILE, "w") as f: json.dump(v, f, ensure_ascii=False)
+        try: tg("deleteMyCommands", scope=json.dumps({"type": "chat", "chat_id": int(cid)}))
+        except Exception: pass
+        try: tg_send("Доступ к боту закрыт.", json.dumps({"remove_keyboard": True}), silent=True, chat=cid)
+        except Exception: pass
+        tg("answerCallbackQuery", callback_query_id=cq["id"], text=f"Убран: {name}")
+        t_, k_ = viewers_text(); edit(msg["message_id"], t_, k_)
+    else:
+        tg("answerCallbackQuery", callback_query_id=cq["id"])
+
 def handle_update(u):
+    src = (u.get("callback_query") or {}).get("message", {}).get("chat", {}).get("id") if "callback_query" in u \
+        else (u.get("message") or {}).get("chat", {}).get("id")
+    if str(src) != TG_CHAT:
+        return handle_viewer(u)
     if "callback_query" in u:
         cq = u["callback_query"]
         msg, data = cq.get("message") or {}, cq.get("data", "")
-        if str(msg.get("chat", {}).get("id")) != TG_CHAT:
-            tg("answerCallbackQuery", callback_query_id=cq["id"]); return
+        if data[:3] in ("va:", "vd:", "vr:"):
+            return viewer_admin(data, cq, msg)
         if data in ("r1", "r7", "rm"):
             tg("answerCallbackQuery", callback_query_id=cq["id"])
             edit(msg["message_id"], report({"r1": "day", "r7": "week", "rm": "month"}[data]), KB_REPORT); return
@@ -1901,6 +1983,8 @@ def handle_update(u):
         tg_send(r[2] if r else inv_down_text(), KB_REFRESH if r or live.get("inv_off") else KB_INV_DOWN, silent=True)
     elif cmd == "/report":
         tg_send(report("day"), KB_REPORT, silent=True)
+    elif cmd == "/viewers":
+        t_, k_ = viewers_text(); tg_send(t_, k_, silent=True)
     elif cmd == "/schedule":
         tg_send(schedule_text(), KB_SCHED, silent=True)
     elif cmd == "/tuya":
@@ -1935,6 +2019,7 @@ def updates_loop():
                                                   {"command": "finance", "description": "Деньги за свет: квартира и бойлер"},
                                                   {"command": "clean", "description": "Очистить чат"},
                                                   {"command": "tuya", "description": "Войти в Tuya заново (QR)"},
+                                                  {"command": "viewers", "description": "Кто может смотреть статус"},
                                                   {"command": "schedule", "description": "График отключений на сегодня и завтра"},
                                                   {"command": "report", "description": "Отчёт за день или неделю"},
                                                   {"command": "logs", "description": "Последние строки лога"},
