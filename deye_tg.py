@@ -556,6 +556,12 @@ def timeline():
 
 def kw(w): return f"{num(w / 1000)} кВт"
 
+def load_of(d):
+    """Нагрузка квартиры. Регистр 178 у Deye иногда отдаёт 0 — тогда считаем по мощности сети минус заряд."""
+    if d.get("load_w", 0) > 0 or d.get("grid_w", 0) <= 0: return d.get("load_w", 0)
+    chg = -d["batt_w"] if d["batt_w"] < -30 else 0
+    return max(0, d["grid_w"] - chg)
+
 def grid_draw(d):
     """(заряд, бойлер, квартира, всего Вт, всего А) — сколько берётся из сети через вводной автомат.
     Через инвертор — по мощности сети (рег. 169): она точнее нагрузки и включает сам инвертор."""
@@ -566,7 +572,7 @@ def grid_draw(d):
         inv_w = d["grid_w"]
         apt = max(0, inv_w - chg)
     else:                                                       # старые данные / сеть не через инвертор
-        apt = max(0, d["load_w"] - (d.get("pv_w") or 0))
+        apt = max(0, load_of(d) - (d.get("pv_w") or 0))
         inv_w = apt + chg
     total = inv_w + bw
     return chg, bw, apt, total, total / max(d["grid_v"], 1)
@@ -608,7 +614,7 @@ def details(d, load=False, pv=False, boiler=True):
     """Свёрнутый блок «Подробнее» (раскрывается по тапу)."""
     if not SHOW_DETAILS: return []
     lines = ["ℹ️ <b>Подробнее</b>"]
-    if load: lines.append(f"🏠 Нагрузка {pw(d['load_w'])}")
+    if load: lines.append(f"🏠 Нагрузка {pw(load_of(d))}")
     if pv and d.get("pv_w"): lines.append(f"☀️ PV {pw(d['pv_w'])}")
     if "batt_t" in d:
         valid = [t for t in live.get("temps") or () if -20 < t < 120]    # у SG06LP1 датчик DC отдаёт мусор
@@ -1652,7 +1658,7 @@ def status(d, grid, avg_w, title="📊 <b>Статус</b>"):
     since = live.get("since") if live.get("grid") == grid else None
     ago_ = f" · с {tt(since)} <i>({dur((time.time() - since) / 3600)})</i>" if since else ""
     card = [(f"🟢 Сеть <b>{d['grid_v']:.0f} В</b>" if grid else "🔴 <b>Сети нет</b>") + ago_,
-            batt_line(d), flow_line(d), f"🏠 Нагрузка <b>{pw(d['load_w'])}</b>"]
+            batt_line(d), flow_line(d), f"🏠 Нагрузка <b>{pw(load_of(d))}</b>"]
     if d.get("pv_w"): card.append(f"☀️ PV <b>{pw(d['pv_w'])}</b>")
     if grid: card += power_lines(d)
     if live.get("faults"): card.append(f"🚨 Активно: <code>{', '.join(live['faults'])}</code>")
