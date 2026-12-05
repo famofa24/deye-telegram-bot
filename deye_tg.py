@@ -1843,7 +1843,8 @@ def handle_viewer(u):
     text = (m.get("text") or "").split("@")[0].strip()
     if chat in viewers():
         if text == "/start":
-            tg_send("👋 <b>Привет!</b>\nКнопка <b>📊 Статус</b> внизу покажет, есть ли свет и сколько заряда в батарее.",
+            tg_send("👋 <b>Привет!</b>\nКнопка <b>📊 Статус</b> внизу покажет, есть ли свет и сколько заряда в батарее. "
+                    "А когда свет пропадёт или появится — я напишу сам.",
                     KB_VIEW_REPLY, silent=True, chat=chat)
         if text in ("/start", "/status", "📊 Статус"):
             tg_send(viewer_status(chat), KB_VIEW, silent=True, chat=chat)
@@ -1851,11 +1852,27 @@ def handle_viewer(u):
     if text == "/start":
         name = html.escape(" ".join(x for x in (frm.get("first_name"), frm.get("last_name")) if x) or "без имени")
         nick = f" (@{html.escape(frm['username'])})" if frm.get("username") else ""
-        tg_send(f"👤 <b>Хочет смотреть статус:</b> {name}{nick}\n<i>Доступ только к /status — без настроек и финансов</i>",
+        tg_send(f"👤 <b>Хочет смотреть статус:</b> {name}{nick}\n<i>Доступ только к статусу и уведомлениям «свет пропал / появился»</i>",
                 kbs(("✅ Дать просмотр", f"va:{chat}"), ("❌ Отклонить", f"vd:{chat}")))
         live.setdefault("vreq", {})[chat] = name
         tg_send("⏳ Запрос отправлен владельцу бота. Как только он подтвердит — появится кнопка «📊 Статус».",
                 KB_NONE, silent=True, chat=chat)
+
+def viewer_light_text(on, d, was, t, disch_w=0):
+    """Короткое «свет пропал / появился» для зрителей — без технических деталей."""
+    if on:
+        return f"🟢 <b>Свет появился</b> · {tt(t)}\n<i>не было {was}</i>\n🔋 Батарея <b>{d['soc']}%</b>"
+    out = [f"🔴 <b>Свет пропал</b> · {tt(t)}", f"<i>был {was}</i>", f"🔋 Батарея <b>{d['soc']}%</b>" +
+           (f" · хватит на <b>{dur(BATT_WH * max(d['soc'] - MIN_SOC, 0) / 100 / disch_w)}</b>" if disch_w >= 50 else "")]
+    cur = current_outage(t) if YASNO_GROUP else None
+    if cur: out.append(f"📅 Свет по графику в <b>{tt(cur[1])}</b>")
+    return "\n".join(out)
+
+def notify_viewers(text):
+    """Зрителям — только свет пропал / появился, тихо не делаем: это важное событие."""
+    for cid in viewers():
+        try: tg_send(text, KB_VIEW, chat=cid)
+        except Exception as e: log.warning("viewer %s: %s", cid, e)
 
 def viewers_text():
     v = viewers()
@@ -1875,7 +1892,8 @@ def viewer_admin(data, cq, msg):
         try: tg("setMyCommands", commands=json.dumps([{"command": "status", "description": "Есть ли свет и заряд батареи"}]),
                 scope=json.dumps({"type": "chat", "chat_id": int(cid)}))
         except Exception as e: log.warning("viewer commands: %s", e)
-        tg_send("✅ <b>Доступ открыт!</b>\nНажмите <b>📊 Статус</b> внизу, чтобы посмотреть, есть ли свет и сколько заряда.",
+        tg_send("✅ <b>Доступ открыт!</b>\nНажмите <b>📊 Статус</b> внизу, чтобы посмотреть, есть ли свет и сколько заряда. "
+                "Когда свет пропадёт или появится — я напишу сам.",
                 KB_VIEW_REPLY, chat=cid)
         tg("answerCallbackQuery", callback_query_id=cq["id"], text="Доступ выдан")
         edit(msg["message_id"], f"✅ <b>Просмотр выдан:</b> {html.escape(v[cid]['name'])}\n<i>Управление — /viewers</i>", KB_NONE)
@@ -2155,6 +2173,7 @@ def main():
                     ch = yasno_refresh(force=True)                # график мог обновиться
                     if ch: send(sched_change_text(*ch), KB_SCHED)
                     mid = send(on_text(d, was, t0, extra=bl), effect=EFF_PARTY)
+                    notify_viewers(viewer_light_text(True, d, was, t0))
                     eta = {"mid": mid, "t0": t0, "was": was, "bl": bl}
                     st["full_sent"] = False
                 else:
@@ -2163,6 +2182,7 @@ def main():
                     bl = boiler_line(boiler_set(False), False) if BOILER_CONTROL else []  # света нет — выключаем
                     recent = mean(list(samples)[-CONFIRM:])
                     send(off_text(d, was, t0, recent, bl))
+                    notify_viewers(viewer_light_text(False, d, was, t0, recent))
                 save(st)
         else:
             cnt = 0
