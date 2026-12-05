@@ -1650,7 +1650,6 @@ def ago(t):
     days = (now().date() - datetime.fromtimestamp(t, TZ).date()).days
     return "сегодня" if days == 0 else "вчера" if days == 1 else f"{days} дн. назад ({datetime.fromtimestamp(t, TZ):%d.%m})"
 
-PENDING = "⏳ <i>Считаю время зарядки…</i>"
 NO_CHARGE = verdict(None, "Батарея не заряжается", "сеть есть 5 мин — проверь Grid Charge / TOU")
 NEAR_FULL = verdict(True, "Батарея почти полная", "последние проценты инвертор не дозаряжает — это нормально")
 
@@ -1672,13 +1671,20 @@ def status(d, grid, avg_w, title="📊 <b>Статус</b>"):
         fc, verd = [], []
     return assemble([f"{title} · {tts(time.time())}"], card, fc, verd, d, boiler=not grid)
 
-def on_text(d, was, t_on, charge_w=None, fc=None, verd=None, extra=()):
-    """fc=None — первое сообщение (ждём заряд), иначе финальное с прогнозом."""
+RAMP_SEC = 300                                        # Deye разгоняет заряд после появления сети до ~5 мин
+
+def on_text(d, was, t_on, charge_w=None, fc=None, verd=None, extra=(), ramp_w=None, step=1):
+    """fc=None — заряд разгоняется: показываем ход и когда будет прогноз; иначе — финальное с прогнозом."""
     head = [f"🟢 <b>Свет появился</b> · {tt(t_on)}", f"<i>не было {was}</i>", *extra]
+    if fc is None:
+        card = [f"⚡ Сеть <b>{d['grid_v']:.0f} В</b>", batt_line(d),
+                f"🔌 Заряд <b>{pw(ramp_w)}</b> · <i>разгоняется</i>" if ramp_w and ramp_w > 50 else f"🔌 Батарея {volts(d['batt_v'])}"]
+        left = max(1, round((t_on + RAMP_SEC - time.time()) / 60))
+        note = "инвертор набирает мощность" if step <= 1 else f"ещё около {left} мин"
+        return "\n".join(head + [quote(card), f"⏳ <b>Считаю прогноз заряда</b> · будет в <b>{tt(t_on + RAMP_SEC)}</b>",
+                                 f"{'▰' * step}{'▱' * (5 - step)} <i>{note}</i>"])
     card = [f"⚡ Сеть <b>{d['grid_v']:.0f} В</b>", batt_line(d),
             f"🔌 Заряд <b>{pw(charge_w)}</b> · {amps(d)}{volts(d['batt_v'])}" if charge_w else f"🔌 Батарея {volts(d['batt_v'])}"]
-    if fc is None:
-        return "\n".join(head + [quote(card), PENDING])
     return assemble(head, card + power_lines(d), fc, verd, d, load=True, pv=True, boiler=False)
 
 def off_text(d, was, t_off, disch_w, extra=()):
@@ -1987,7 +1993,6 @@ def main():
     st = load_json(STATE_FILE, {"grid": None, "since": time.time(), "alerted": [], "full_sent": True, "offset": 0})
     sched.update(load_json(YASNO_CACHE, {}))
     samples = deque(maxlen=6)     # мощность батареи для сглаживания
-    chg = deque(maxlen=6)         # ≈1 мин стабильного заряда после появления сети
     eta = None                    # ждём прогноз после появления сети
     cnt, d, fail_since = 0, None, None
     link_alert = st.get("link_alert", False)                      # помним и после перезапуска бота
@@ -2066,7 +2071,7 @@ def main():
                     if ch: send(sched_change_text(*ch), KB_SCHED)
                     mid = send(on_text(d, was, t0, extra=bl), effect=EFF_PARTY)
                     eta = {"mid": mid, "t0": t0, "was": was, "bl": bl}
-                    chg.clear(); st["full_sent"] = False
+                    st["full_sent"] = False
                 else:
                     eta = None
                     st["alerted"] = [x for x in SOC_ALERTS if d["soc"] <= x]
@@ -2077,18 +2082,28 @@ def main():
         else:
             cnt = 0
 
-        # прогноз заряда: ждём ~1 мин стабильного заряда (у Deye задержка подключения к сети)
+        # прогноз заряда: ждём, пока Deye разгонит заряд (мощность устоялась или прошло RAMP_SEC)
         if st["grid"] and eta:
-            chg.append(-d["batt_w"])
+            el = t0 - eta["t0"]
+            eta.setdefault("pts", []).append((t0, -d["batt_w"]))
+            last = [w for t_, w in eta["pts"] if t0 - t_ <= 60]
+            prev = [w for t_, w in eta["pts"] if 60 < t0 - t_ <= 120]
+            now_w = mean(last)
+            stable = (el >= 90 and prev and min(last) > 50 and abs(now_w - mean(prev)) <= 0.05 * max(now_w, 1))
             fc, verd, cw = None, None, None
             if d["soc"] >= 99:
                 fc = [next_line(t0)[1]] if YASNO_GROUP else []
                 verd = verdict(True, "Батарея уже полная") + notes()
                 st["full_sent"] = True
-            elif len(chg) == chg.maxlen and min(chg) > 50:
-                cw = mean(chg); fc, verd = charge_forecast(d["soc"], cw)
-            elif t0 - eta["t0"] > 300:
+            elif (stable or el >= RAMP_SEC) and now_w > 50:
+                cw = now_w; fc, verd = charge_forecast(d["soc"], cw)
+                verd = verd + [f"<i>мощность заряда устоялась за {dur(el / 3600)}</i>"]
+            elif el >= RAMP_SEC + 60:
                 fc, verd = [], (NEAR_FULL if d["soc"] >= 95 else NO_CHARGE)
+            elif eta["mid"] and t0 - eta.get("shown", eta["t0"]) >= 60:  # раз в минуту — ход разгона
+                step = min(5, 1 + int(el // 60))
+                edit(eta["mid"], on_text(d, eta["was"], eta["t0"], extra=eta.get("bl", ()), ramp_w=now_w, step=step))
+                eta["shown"] = t0
             if fc is not None:
                 text = on_text(d, eta["was"], eta["t0"], cw, fc, verd, eta.get("bl", ()))
                 if not (eta["mid"] and edit(eta["mid"], text)): send(text)
