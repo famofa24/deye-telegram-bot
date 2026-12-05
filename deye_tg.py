@@ -630,11 +630,11 @@ def details(d, load=False, pv=False, boiler=True):
     lines.append(f"🕓 Данные на {tts(time.time())}")
     return [fold(lines)]
 
-def assemble(head, card, fc, verd, d, **det):
+def assemble(head, card, fc, verd, d, details_=True, **det):
     seen, tail = set(), []
     for x in fc + verd + timeline():                               # одна и та же строка — только один раз
         if x not in seen: seen.add(x); tail.append(x)
-    return "\n".join(head + [quote(card)] + tail + details(d, **det))
+    return "\n".join(head + [quote(card)] + tail + (details(d, **det) if details_ else []))
 
 # ================= история =================
 def db():
@@ -1673,16 +1673,18 @@ def status(d, grid, avg_w, title="📊 <b>Статус</b>"):
 
 RAMP_SEC = 300                                        # Deye разгоняет заряд после появления сети до ~5 мин
 
-def on_text(d, was, t_on, charge_w=None, fc=None, verd=None, extra=(), ramp_w=None, step=1):
+def on_text(d, was, t_on, charge_w=None, fc=None, verd=None, extra=(), ramp_w=None, step=1, viewer=False):
     """fc=None — заряд разгоняется: показываем ход и когда будет прогноз; иначе — финальное с прогнозом."""
     head = [f"🟢 <b>Свет появился</b> · {tt(t_on)}", f"<i>не было {was}</i>", *extra]
     if fc is None:
-        card = [f"⚡ Сеть <b>{d['grid_v']:.0f} В</b>", batt_line(d),
-                f"🔌 Заряд <b>{pw(ramp_w)}</b> · <i>разгоняется</i>" if ramp_w and ramp_w > 50 else f"🔌 Батарея {volts(d['batt_v'])}"]
+        card = [f"⚡ Сеть <b>{d['grid_v']:.0f} В</b>", batt_line(d)] + ([] if viewer else
+                [f"🔌 Заряд <b>{pw(ramp_w)}</b> · <i>разгоняется</i>" if ramp_w and ramp_w > 50 else f"🔌 Батарея {volts(d['batt_v'])}"])
         left = max(1, round((t_on + RAMP_SEC - time.time()) / 60))
         note = "инвертор набирает мощность" if step <= 1 else f"ещё около {left} мин"
         return "\n".join(head + [quote(card), f"⏳ <b>Считаю прогноз заряда</b> · будет в <b>{tt(t_on + RAMP_SEC)}</b>",
                                  f"{'▰' * step}{'▱' * (5 - step)} <i>{note}</i>"])
+    if viewer:                                                       # зрителю — без строк про заряд и деталей
+        return assemble(head, [f"⚡ Сеть <b>{d['grid_v']:.0f} В</b>", batt_line(d)], fc, verd, d, details_=False)
     card = [f"⚡ Сеть <b>{d['grid_v']:.0f} В</b>", batt_line(d),
             f"🔌 Заряд <b>{pw(charge_w)}</b> · {amps(d)}{volts(d['batt_v'])}" if charge_w else f"🔌 Батарея {volts(d['batt_v'])}"]
     return assemble(head, card + power_lines(d), fc, verd, d, load=True, pv=True, boiler=False)
@@ -1869,10 +1871,12 @@ def viewer_light_text(on, d, was, t, disch_w=0):
     return "\n".join(out)
 
 def notify_viewers(text):
-    """Зрителям — только свет пропал / появился, тихо не делаем: это важное событие."""
+    """Зрителям — только свет пропал / появился (со звуком: важное событие). {chat: message_id}."""
+    out = {}
     for cid in viewers():
-        try: tg_send(text, KB_VIEW, chat=cid)
+        try: out[cid] = tg_send(text, KB_VIEW, chat=cid)
         except Exception as e: log.warning("viewer %s: %s", cid, e)
+    return out
 
 def viewers_text():
     v = viewers()
@@ -2173,8 +2177,8 @@ def main():
                     ch = yasno_refresh(force=True)                # график мог обновиться
                     if ch: send(sched_change_text(*ch), KB_SCHED)
                     mid = send(on_text(d, was, t0, extra=bl), effect=EFF_PARTY)
-                    notify_viewers(viewer_light_text(True, d, was, t0))
-                    eta = {"mid": mid, "t0": t0, "was": was, "bl": bl}
+                    vmids = notify_viewers(on_text(d, was, t0, viewer=True))
+                    eta = {"mid": mid, "t0": t0, "was": was, "bl": bl, "vmids": vmids}
                     st["full_sent"] = False
                 else:
                     eta = None
@@ -2208,10 +2212,14 @@ def main():
             elif eta["mid"] and t0 - eta.get("shown", eta["t0"]) >= 60:  # раз в минуту — ход разгона
                 step = min(5, 1 + int(el // 60))
                 edit(eta["mid"], on_text(d, eta["was"], eta["t0"], extra=eta.get("bl", ()), ramp_w=now_w, step=step))
+                for cid, vm in (eta.get("vmids") or {}).items():
+                    edit(vm, on_text(d, eta["was"], eta["t0"], step=step, viewer=True), KB_VIEW, chat=cid)
                 eta["shown"] = t0
             if fc is not None:
                 text = on_text(d, eta["was"], eta["t0"], cw, fc, verd, eta.get("bl", ()))
                 if not (eta["mid"] and edit(eta["mid"], text)): send(text)
+                for cid, vm in (eta.get("vmids") or {}).items():
+                    edit(vm, on_text(d, eta["was"], eta["t0"], cw, fc, verd, viewer=True), KB_VIEW, chat=cid)
                 eta = None
 
         full_n = full_n + 1 if d["soc"] >= 100 else 0
