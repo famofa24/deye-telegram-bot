@@ -446,12 +446,42 @@ def next_line(t):
     if not n: return None, f"{cal()} <i>По графику отключений больше нет</i>"
     return n, f"{cal()} Отключение <b>{tt(n[0])}–{tt(n[1], 't')}</b> · {rel(n[0])}"
 
+TAIL_DEFAULT_MIN = 25                               # последние 95→100% (малый ток), если в истории нет замера
+_tail_cache = {"t": 0, "min": TAIL_DEFAULT_MIN}
+
+def tail_minutes():
+    """Сколько минут в прошлый раз заняли последние проценты (от 95% до 100% при свете). Кэш на час."""
+    if time.time() - _tail_cache["t"] < 3600: return _tail_cache["min"]
+    _tail_cache["t"] = time.time()
+    try:
+        with closing(db()) as c:
+            rows = c.execute("select ts, soc, grid from samples where ts >= ? order by ts",
+                             (time.time() - 30 * 86400,)).fetchall()
+        start, found = None, []
+        for (ts, soc, g), prev in zip(rows, [None] + rows[:-1]):
+            if g != 1 or (prev and ts - prev[0] > 300): start = None; continue
+            if soc >= 95 and start is None and prev and prev[1] < 95: start = ts
+            if soc < 95: start = None
+            if soc >= 100 and start: found.append((ts - start) / 60); start = None
+        if found: _tail_cache["min"] = max(10, min(60, found[-1]))
+    except Exception as e:
+        log.warning("tail: %s", e)
+    return _tail_cache["min"]
+
 def charge_forecast(soc, charge_w):
-    """(строки прогноза, вердикт): время до 100% и успеет ли до отключения."""
+    """(строки прогноза, вердикт): до 95% — полной мощностью, последние проценты — «хвост» из истории."""
     t = time.time()
-    h = BATT_WH * (100 - soc) / 100 / charge_w
-    t_full = t + h * 3600
-    fc, verd = [f"⏱ До 100%: <b>{dur(h)}</b> · к {tt(t_full)}"], []
+    tail = tail_minutes() * 60
+    if soc < 95:
+        h95 = BATT_WH * (95 - soc) / 100 / charge_w
+        t95 = t + h95 * 3600
+        t_full = t95 + tail
+        fc = [f"⏱ До 95%: <b>{dur(h95)}</b> · к {tt(t95)}",
+              f"🔋 До 100%: ≈ <b>к {tt(t_full)}</b> · <i>последние проценты заряжаются медленнее</i>"]
+    else:
+        t_full = t + tail * (100 - soc) / 5
+        fc = [f"🔋 До 100%: ≈ <b>к {tt(t_full)}</b> · <i>последние проценты заряжаются медленнее</i>"]
+    verd = []
     if not YASNO_GROUP: return fc, verd
     n, line = next_line(t)
     fc.append(line)
@@ -460,10 +490,10 @@ def charge_forecast(soc, charge_w):
         if margin >= MARGIN_MIN:
             verd = verdict(True, "Успеет зарядиться", f"запас <u>{dur(margin / 60)}</u>")
         elif margin >= 0:
-            verd = verdict(None, "Впритык", "последние % заряжаются медленнее")
+            verd = verdict(None, "Впритык", "успеет почти в последний момент")
         else:
             soc_at = min(100, soc + charge_w * (n[0] - t) / 3600 / BATT_WH * 100)
-            verd = verdict(False, "Не успеет", f"к {tt(n[0])} будет ≈ <u>{soc_at:.0f}%</u>")
+            verd = verdict(False, "Не успеет до 100%", f"к {tt(n[0])} будет ≈ <u>{min(soc_at, 99):.0f}%</u>")
     return fc, verd + notes()
 
 def outage_forecast(soc, disch_w):
