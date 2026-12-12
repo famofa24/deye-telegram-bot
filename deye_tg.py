@@ -395,6 +395,16 @@ def yasno_refresh(force=False):
                 changed = ("back", [], slots)
             elif not now_em and prev.get("slots") != slots:
                 changed = ("slots", prev.get("slots") or [], slots)
+        try:                                          # журнал изменений графика — чтобы потом разобраться
+            snap = {k: {"date": (g.get(k) or {}).get("date"), "status": (g.get(k) or {}).get("status"),
+                        "slots": [[x["start"], x["end"]] for x in (g.get(k) or {}).get("slots", []) if x.get("type") == "Definite"]}
+                    for k in ("today", "tomorrow")}
+            if snap != sched.get("last_snap"):
+                with open(os.path.join(os.path.dirname(STATE_FILE) or ".", "yasno_history.jsonl"), "a") as f:
+                    f.write(json.dumps({"at": int(time.time()), "updatedOn": g.get("updatedOn"), **snap}) + "\n")
+                sched["last_snap"] = snap
+        except Exception as e:
+            log.warning("yasno history: %s", e)
         if now_em:                                    # во время аварийных ЯСНО не отдаёт окна — помним отменённые
             if changed and changed[0] == "emergency" and changed[1]:
                 sched["cancelled"] = {"date": today.get("date"), "slots": changed[1]}
