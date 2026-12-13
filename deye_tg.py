@@ -363,62 +363,95 @@ def merge(slots):
         else: out.append([a, b])
     return out
 
+# Основной источник графика — открытые данные ДТЕК (проект «Світлобот», CC BY 4.0: https://svitlobot.in.ua,
+# https://github.com/Svitlobot-official/timetables). ЯСНО — фоном: статус аварийных, сверка и запасной источник.
+SCHED_URL = E("SCHED_URL", "https://raw.githubusercontent.com/Svitlobot-official/timetables/main/kyiv/{group}.json")
+
+def hm2min(x):
+    h, m = map(int, x.split(":")); return h * 60 + m
+
+def primary_get():
+    """{дата ISO: [[нач, кон] мин] | None (не опубликовано)} и время обновления источника."""
+    req = urllib.request.Request(SCHED_URL.format(group=YASNO_GROUP), headers={"User-Agent": "deye-tg"})
+    with urllib.request.urlopen(req, timeout=10) as r: d = json.load(r)
+    days = {x["date"]: (None if x.get("outages") is None else [[hm2min(a), hm2min(b)] for a, b in x["outages"]])
+            for x in d.get("days", [])}
+    return days, d.get("source_updated_at") or d.get("updated_at")
+
+def yasno_norm():
+    """ЯСНО в том же виде: {дата: {"status", "slots"}} и updatedOn."""
+    data = yasno_get()
+    g = data.get(YASNO_GROUP) or {}
+    out = {}
+    for key in ("today", "tomorrow"):
+        day = g.get(key) or {}
+        if "date" in day:
+            out[day["date"][:10]] = {"status": day.get("status"), "slots": merge(
+                [s["start"], s["end"]] for s in day.get("slots", []) if s.get("type") == "Definite")}
+    return out, g.get("updatedOn")
+
 def yasno_refresh(force=False):
-    """Обновляет график. Возвращает (было, стало) в минутах, если изменился график на сегодня."""
+    """Обновляет график. Возвращает (вид, было, стало), если изменилось на сегодня."""
     global yasno_next_try
     if not YASNO_GROUP or (not force and time.time() < yasno_next_try): return None
     yasno_next_try = time.time() + YASNO_EVERY
-    try:
-        data = yasno_get()
-        if YASNO_GROUP not in data:
-            log.error("yasno: группы %s нет, есть: %s", YASNO_GROUP, ", ".join(sorted(data))); return
-        g, ev = data[YASNO_GROUP], []
-        for key in ("today", "tomorrow"):
-            day = g.get(key) or {}
-            if "date" not in day: continue
-            base = datetime.fromisoformat(day["date"]).date()
-            ev += [(at_min(base, s["start"]), at_min(base, s["end"]))
-                   for s in day.get("slots", []) if s.get("type") == "Definite"]
-        merged = []
-        for a, b in sorted(ev):                       # склеиваем 22–24 + 00–02 в одно окно
-            if merged and a <= merged[-1][1]: merged[-1][1] = max(b, merged[-1][1])
-            else: merged.append([a, b])
-        sched["tomorrow_known"] = bool((g.get("tomorrow") or {}).get("date"))
-        today = g.get("today") or {}
-        slots = merge([s["start"], s["end"]] for s in today.get("slots", []) if s.get("type") == "Definite")
-        prev, changed = sched.get("today"), None
-        was_em, now_em = sched.get("status") == EMERGENCY, today.get("status") == EMERGENCY
-        if prev and prev.get("date") == today.get("date"):
-            if not was_em and now_em:
-                changed = ("emergency", prev.get("slots") or [], [])
-            elif was_em and not now_em:
-                changed = ("back", [], slots)
-            elif not now_em and prev.get("slots") != slots:
-                changed = ("slots", prev.get("slots") or [], slots)
-        try:                                          # журнал изменений графика — чтобы потом разобраться
-            snap = {k: {"date": (g.get(k) or {}).get("date"), "status": (g.get(k) or {}).get("status"),
-                        "slots": [[x["start"], x["end"]] for x in (g.get(k) or {}).get("slots", []) if x.get("type") == "Definite"]}
-                    for k in ("today", "tomorrow")}
-            if snap != sched.get("last_snap"):
-                with open(os.path.join(os.path.dirname(STATE_FILE) or ".", "yasno_history.jsonl"), "a") as f:
-                    f.write(json.dumps({"at": int(time.time()), "updatedOn": g.get("updatedOn"), **snap}) + "\n")
-                sched["last_snap"] = snap
-        except Exception as e:
-            log.warning("yasno history: %s", e)
-        if now_em:                                    # во время аварийных ЯСНО не отдаёт окна — помним отменённые
-            if changed and changed[0] == "emergency" and changed[1]:
-                sched["cancelled"] = {"date": today.get("date"), "slots": changed[1]}
-        else:
-            sched.pop("cancelled", None)
-        sched.update(events=merged, status=today.get("status"), ok_at=time.time(),
-                     status_tomorrow=(g.get("tomorrow") or {}).get("status"), updated=g.get("updatedOn"),
-                     today={"date": today.get("date"), "slots": slots})
-        with open(YASNO_CACHE, "w") as f: json.dump(sched, f)
-        return changed
+    d_today, d_tom = f"{now().date():%Y-%m-%d}", f"{now().date() + timedelta(days=1):%Y-%m-%d}"
+    prim = yas = None
+    try: prim = primary_get()
+    except Exception as e: log.warning("график (основной): %s %s", type(e).__name__, e)
+    try: yas = yasno_norm()
+    except Exception as e: log.warning("yasno: %s %s", type(e).__name__, e)
+    if not prim and not yas:
+        yasno_next_try = time.time() + 120; return None
+    if not prim and sched.get("src") != "yasno": log.warning("график: основной источник недоступен — беру ЯСНО")
+    if prim and sched.get("src") == "yasno": log.info("график: основной источник снова доступен")
+    src = "primary" if prim else "yasno"
+    ydays, yupd = yas if yas else ({}, None)
+    def day(ds):                                       # окна дня: основной источник, иначе ЯСНО
+        if prim: return prim[0].get(ds)
+        y = ydays.get(ds); return None if not y or y["status"] == "WaitingForSchedule" else y["slots"]
+    slots, slots_tom = day(d_today), day(d_tom)
+    now_em = (ydays.get(d_today) or {}).get("status") == EMERGENCY
+    tom_em = (ydays.get(d_tom) or {}).get("status") == EMERGENCY
+    try:                                               # сверка с ЯСНО — только в журнал
+        mism = {ds: {"main": day(ds), "yasno": ydays[ds]["slots"]} for ds in (d_today, d_tom)
+                if prim and ds in ydays and ydays[ds]["status"] == "ScheduleApplies" and day(ds) is not None
+                and merge(day(ds)) != ydays[ds]["slots"]}
+        snap = {"src": src, "today": slots, "tomorrow": slots_tom, "em": [now_em, tom_em], "mismatch": mism}
+        if snap != sched.get("last_snap"):
+            with open(os.path.join(os.path.dirname(STATE_FILE) or ".", "yasno_history.jsonl"), "a") as f:
+                f.write(json.dumps({"at": int(time.time()), "updated": prim[1] if prim else yupd, "yasno_updated": yupd,
+                                    "date": d_today, **snap}) + "\n")
+            if mism and mism != (sched.get("last_snap") or {}).get("mismatch"):
+                log.info("график: ЯСНО расходится с основным источником: %s", mism)
+            sched["last_snap"] = snap
     except Exception as e:
-        log.warning("yasno: %s", e)
-        yasno_next_try = time.time() + 120
-    return None
+        log.warning("график history: %s", e)
+    ev = []
+    for ds, sl in ((d_today, slots), (d_tom, slots_tom)):
+        base = datetime.fromisoformat(ds).date()
+        if sl and not (now_em if ds == d_today else tom_em):
+            ev += [(at_min(base, a_), at_min(base, b_)) for a_, b_ in sl]
+    merged = []
+    for a_, b_ in sorted(ev):                          # склеиваем 22–24 + 00–02 в одно окно
+        if merged and a_ <= merged[-1][1]: merged[-1][1] = max(b_, merged[-1][1])
+        else: merged.append([a_, b_])
+    cur = merge(slots or [])
+    prev, changed = sched.get("today"), None
+    was_em = sched.get("status") == EMERGENCY
+    if prev and (prev.get("date") or "")[:10] == d_today:
+        if not was_em and now_em: changed = ("emergency", prev.get("slots") or cur, [])
+        elif was_em and not now_em: changed = ("back", [], cur)
+        elif not now_em and prev.get("slots") != cur and slots is not None: changed = ("slots", prev.get("slots") or [], cur)
+    if now_em and cur: sched["cancelled"] = {"date": d_today, "slots": cur}       # отменённый (настоящий) график
+    elif not now_em: sched.pop("cancelled", None)
+    status = EMERGENCY if now_em else ("ScheduleApplies" if slots is not None else "WaitingForSchedule")
+    sched.update(events=merged, status=status, ok_at=time.time(), src=src,
+                 status_tomorrow=EMERGENCY if tom_em else ("ScheduleApplies" if slots_tom is not None else "WaitingForSchedule"),
+                 tomorrow_known=slots_tom is not None or tom_em, updated=prim[1] if prim else yupd,
+                 today={"date": d_today, "slots": cur})
+    with open(YASNO_CACHE, "w") as f: json.dump(sched, f)
+    return changed
 
 EMERGENCY = "EmergencyShutdowns"
 
@@ -427,8 +460,8 @@ def emergency(day_offset=0):
 
 def yasno_upd():
     """«данные ЯСНО на 09:44» — когда ЯСНО обновил график на своём сервере."""
-    try: return f"данные ЯСНО на {datetime.fromisoformat(sched['updated']).astimezone(TZ):%H:%M}"
-    except Exception: return "данные ЯСНО"
+    try: return f"график обновлён в {datetime.fromisoformat(sched['updated']).astimezone(TZ):%H:%M}"
+    except Exception: return "график обновлён"
 
 def next_outage(t):
     return next((e for e in sched["events"] if e[0] > t), None)
@@ -566,7 +599,7 @@ def schedule_text():
         lines.append(f"⏱ Всего без света: <b>{dur(sum(b - a for a, b in wins) / 3600)}</b>")
         out.append(quote(lines))
     out += [x for x in notes() if "аварийные" not in x]
-    out.append(f'<i>{yasno_upd()}</i> · <a href="{YASNO_LINK}">yasno.ua</a>')
+    out.append(f"<i>{yasno_upd()}</i>")
     return "\n".join(out)
 
 def timeline():
