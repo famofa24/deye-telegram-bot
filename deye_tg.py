@@ -805,10 +805,14 @@ def battery_text():
     with closing(db()) as c:
         rows = c.execute("select ts, soc, grid, dis from samples where ts >= ? order by ts",
                          (time.time() - 366 * 86400,)).fetchall()
+    bc = live.get("batt_change") or {}
     est = [(s["t"], s["e"] / (s["soc0"] - s["soc1"]) * 100) for s in discharge_sessions(rows)
-           if s["soc0"] - s["soc1"] >= 20 and s["e"] > 0]
+           if s["soc0"] - s["soc1"] >= 20 and s["e"] > 0 and s["t"] > bc.get("at", 0)]   # после смены батарей — заново
     e, d = live.get("energy") or {}, live.get("d") or {}
-    if e.get("tdis"):
+    if e.get("tdis") and bc.get("tdis"):                            # до смены — старая ёмкость, после — новая
+        cycles = bc["tdis"] / (bc["old_wh"] / 1000) + (e["tdis"] - bc["tdis"]) / nominal
+        cyc = f"🔄 Циклов: <b>{num(cycles)}</b> · отдано всего {kwh(e['tdis'])}"
+    elif e.get("tdis"):
         cyc = f"🔄 Циклов: <b>{num(e['tdis'] / nominal)}</b> · отдано всего {kwh(e['tdis'])}"
     else:
         per_day = {}
@@ -832,6 +836,8 @@ def battery_text():
     late = live.get("full_at") and CALIB_DAYS and time.time() - live["full_at"] > CALIB_DAYS * 86400
     if live.get("full_at"):
         card.append(f"🎯 Полный заряд: {ago(live['full_at'])}" + (" · <b>пора калибровать</b>" if late else ""))
+    if bc.get("at"):
+        card.append(f"🧩 Ёмкость системы: <b>{num(nominal, 2)} кВт·ч</b> · с {datetime.fromtimestamp(bc['at'], TZ):%d.%m}")
     out = [f"🔋 <b>Батарея</b> · {tts(time.time())}", quote(card)]
     if late:
         out.append("<i>Зарядите до 100% и дайте постоять час-другой: BMS уточнит процент заряда</i>")
@@ -2151,6 +2157,16 @@ def main():
     live["faults"] = st.get("faults", [])
     if "full_at" not in st: st["full_at"] = time.time(); save(st)  # отсчёт калибровки — с первого запуска
     live["full_at"] = st["full_at"]
+    if st.get("batt_wh") is None:
+        st["batt_wh"] = BATT_WH; save(st)
+    elif st["batt_wh"] != BATT_WH:                                  # поменяли батареи (BATTERY_KWH)
+        st["batt_change"] = {"at": int(time.time()), "old_wh": st["batt_wh"]}
+        log.info("ёмкость батареи %s → %s Вт·ч", st["batt_wh"], BATT_WH)
+        send(f"🔋 <b>Ёмкость батарей: {num(st['batt_wh'] / 1000, 2)} → {num(BATT_WH / 1000, 2)} кВт·ч</b>\n"
+             "<i>Прогнозы «хватит на» и «до 100%» считаются по новой ёмкости. "
+             "Реальная ёмкость в «Батарея» начнёт считаться заново, циклы — продолжатся.</i>", KB_NOW, silent=True)
+        st["batt_wh"] = BATT_WH; save(st)
+    live["batt_change"] = st.get("batt_change")
     live.update(grid=st.get("grid"), since=st.get("since"))         # «свет есть / нет с …» в статусе
     if os.path.exists(RESTART_FLAG):                             # бот поднялся после /restart
         try: took = int(time.time() - float(open(RESTART_FLAG).read()))
@@ -2283,6 +2299,9 @@ def main():
                 f = None; log.warning("faults: %s", e)
             if f:
                 state, cur, live["temps"], live["energy"] = f
+                bc = st.get("batt_change")
+                if bc and "tdis" not in bc and live["energy"].get("tdis"):
+                    bc["tdis"] = live["energy"]["tdis"]; save(st); live["batt_change"] = bc
                 fcnt = fcnt + 1 if cur == fpend else 1
                 fpend = cur
                 if fcnt == 2 and cur != st.get("faults", []):     # два чтения подряд — не случайность
