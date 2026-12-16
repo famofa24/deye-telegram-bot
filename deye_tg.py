@@ -2185,6 +2185,7 @@ def main():
     live["inv_off"] = st.get("inv_off")                            # «инвертор выключен вами» — не беспокоить
     polls, fpend, fcnt = 0, None, 0
     hist_at, over_n, over_at = 0, 0, 0
+    off_edit = 0                                                   # «Свет пропал» обновляется раз в минуту
     spike, full_n = None, 0                       # фильтр скачков SOC и антидребезг «заряжена»
     boiler_alert = False
     live["faults"] = st.get("faults", [])
@@ -2262,6 +2263,7 @@ def main():
                 was = dur((t0 - st["since"]) / 3600)
                 st.update(grid=grid, since=t0); live.update(grid=grid, since=t0)
                 if grid:
+                    st.pop("off", None)
                     bl = boiler_line(boiler_set(True), True) if BOILER_CONTROL else []   # свет есть — бойлер включаем
                     ch = yasno_refresh(force=True)                # график мог обновиться
                     if ch: send(sched_change_text(*ch), KB_SCHED)
@@ -2274,7 +2276,7 @@ def main():
                     st["alerted"] = [x for x in SOC_ALERTS if d["soc"] <= x]
                     bl = boiler_line(boiler_set(False), False) if BOILER_CONTROL else []  # света нет — выключаем
                     recent = mean(list(samples)[-CONFIRM:])
-                    send(off_text(d, was, t0, recent, bl))
+                    st["off"] = {"mid": send(off_text(d, was, t0, recent, bl)), "was": was, "bl": bl}  # обновляем это же сообщение
                     notify_viewers(viewer_light_text(False, d, was, t0, recent))
                 save(st)
         else:
@@ -2323,6 +2325,11 @@ def main():
                     send("⚠️ <b>Бойлер не отключается</b>\n<i>Света нет, а розетка включена — выключи бойлер вручную</i>")
                     boiler_alert = True
             if st["grid"]: boiler_alert = False
+
+        off = st.get("off")
+        if st["grid"] is False and off and off.get("mid") and t0 - off_edit >= 60:   # живое «Свет пропал»
+            edit(off["mid"], off_text(d, off["was"], st["since"], avg, off.get("bl", [])))
+            off_edit = t0
 
         polls += 1                                                # ошибки и предупреждения
         if FAULT_EVERY and polls % FAULT_EVERY == 0:
