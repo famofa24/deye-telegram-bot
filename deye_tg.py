@@ -1774,6 +1774,14 @@ def off_text(d, was, t_off, disch_w, extra=()):
     fc, verd = outage_forecast(d["soc"], disch_w)
     return assemble(head, card, fc, verd, d, pv=True)
 
+def off_live(text, d, disch_w):
+    """«Свет пропал»: в исходном тексте заменить только карточку (заряд, нагрузка) и строку «Хватит на»."""
+    text = re.sub(r"<blockquote>.*?</blockquote>",
+                  lambda _: quote([batt_line(d), f"🏠 Нагрузка <b>{pw(load_of(d))}</b> · {volts(d['batt_v'])}"]), text, count=1, flags=re.S)
+    fc = outage_forecast(d["soc"], disch_w)[0]
+    if fc and fc[0].startswith("⏳"): text = re.sub(r"^⏳ Хватит на.*$", lambda _: fc[0], text, count=1, flags=re.M)
+    return text
+
 def soc_text(d, disch_w):
     fc, verd = outage_forecast(d["soc"], disch_w)
     return "\n".join([f"🪫 <b>Батарея {d['soc']}%</b> {bar(d['soc'])}"] + fc + verd)
@@ -2276,7 +2284,8 @@ def main():
                     st["alerted"] = [x for x in SOC_ALERTS if d["soc"] <= x]
                     bl = boiler_line(boiler_set(False), False) if BOILER_CONTROL else []  # света нет — выключаем
                     recent = mean(list(samples)[-CONFIRM:])
-                    st["off"] = {"mid": send(off_text(d, was, t0, recent, bl)), "was": was, "bl": bl}  # обновляем это же сообщение
+                    txt = off_text(d, was, t0, recent, bl)
+                    st["off"] = {"mid": send(txt), "text": txt}            # потом меняем только заряд, нагрузку, «хватит на»
                     notify_viewers(viewer_light_text(False, d, was, t0, recent))
                 save(st)
         else:
@@ -2328,7 +2337,7 @@ def main():
 
         off = st.get("off")
         if st["grid"] is False and off and off.get("mid") and t0 - off_edit >= 60:   # живое «Свет пропал»
-            edit(off["mid"], off_text(d, off["was"], st["since"], avg, off.get("bl", [])))
+            edit(off["mid"], off_live(off["text"], d, avg))
             off_edit = t0
 
         polls += 1                                                # ошибки и предупреждения
