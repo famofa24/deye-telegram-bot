@@ -445,6 +445,19 @@ def yasno_refresh(force=False):
         elif not now_em and prev.get("slots") != cur and slots is not None: changed = ("slots", prev.get("slots") or [], cur)
     if now_em and cur: sched["cancelled"] = {"date": d_today, "slots": cur}       # отменённый (настоящий) график
     elif not now_em: sched.pop("cancelled", None)
+    # заявленный график ДТЕК в аварийные дни: только показ, в events (прогнозы, напоминания) не идёт
+    planned = {ds: merge(sl) for ds, sl, em in ((d_today, slots, now_em), (d_tom, slots_tom, tom_em)) if em and sl is not None}
+    sent = {k: v for k, v in (sched.get("planned_sent") or {}).items() if k >= d_today}
+    for ds, sl in planned.items():
+        if sent.get(ds) == sl: continue
+        if ds == d_today and ds not in sent:           # сегодняшний при входе в аварийные — уже в «График не действует»
+            sent[ds] = sl; continue
+        try:
+            send(planned_text(ds, sl, ds in sent), KB_SCHED)
+            sent[ds] = sl
+        except Exception as e:
+            log.warning("planned: %s", e)
+    sched["planned"], sched["planned_sent"] = planned, sent
     status = EMERGENCY if now_em else ("ScheduleApplies" if slots is not None else "WaitingForSchedule")
     sched.update(events=merged, status=status, ok_at=time.time(), src=src,
                  status_tomorrow=EMERGENCY if tom_em else ("ScheduleApplies" if slots_tom is not None else "WaitingForSchedule"),
@@ -454,6 +467,17 @@ def yasno_refresh(force=False):
     return changed
 
 EMERGENCY = "EmergencyShutdowns"
+PLANNED_WARN = "⚠️ Аварийные отключения: график ДТЕК может не соблюдаться"
+
+def planned_lines(slots):
+    return ([f"⚫️ {hhmm(a)}–{'24:00' if b >= 1440 else hhmm(b)}" for a, b in slots] +
+            [f"⏱ Всего без света: <b>{dur(sum(b - a for a, b in slots) / 60)}</b>"]) if slots else ["✅ Отключений нет"]
+
+def planned_text(ds, slots, changed):
+    d = datetime.fromisoformat(ds).date()
+    day = "сегодня" if d == now().date() else "завтра" if d == now().date() + timedelta(days=1) else f"{d:%d.%m}"
+    head = f"📅 <b>График ДТЕК на {day} {'изменился' if changed else 'опубликован'}</b> · {d.day} {MONTHS_GEN[d.month - 1]}"
+    return "\n".join([head, quote(planned_lines(slots)), f"<i>{PLANNED_WARN}</i>"])
 
 def emergency(day_offset=0):
     return sched.get("status" if day_offset == 0 else "status_tomorrow") == EMERGENCY
@@ -569,21 +593,18 @@ def schedule_text():
     if ch: send(sched_change_text(*ch), KB_SCHED)                           # изменение не теряем — уведомим как обычно
     t = time.time()
     out = [f"📅 <b>График отключений</b> · черга {YASNO_GROUP}"]
-    if emergency(0) and (emergency(1) or not sched.get("tomorrow_known")):    # графика нет — коротко
-        c = sched.get("cancelled") or {}
-        was = (["По графику было: " + ", ".join(f"{hhmm(x)}–{hhmm(y)}" for x, y in c["slots"])]
-               if c.get("slots") and c.get("date", "")[:10] == f"{now().date():%Y-%m-%d}" else [])
-        out.append(quote(["Сегодня: 🟠 <b>график не действует</b> — аварийные отключения"] + was +
-                         (["Завтра: 🟠 <b>график не действует</b>"] if emergency(1) else ["Завтра: <i>график ещё не опубликован</i>"])))
-        out.append(f"<i>Напишу, когда график вернётся · {yasno_upd()}</i>")
-        return "\n".join(out)
+    if emergency(0) or emergency(1):
+        out.append(f"<b>{PLANNED_WARN}</b>")
     for i, (d, label) in enumerate(((now().date(), "Сегодня"), (now().date() + timedelta(days=1), "Завтра"))):
         d0 = datetime.combine(d, dtime(0), tzinfo=TZ).timestamp()
         hm_ = lambda x: "24:00" if x - d0 >= 86400 else f"{datetime.fromtimestamp(x, TZ):%H:%M}"
         wins = day_windows(d)
         out.append(f"\n📆 <b>{label}</b> · {d.day} {MONTHS_GEN[d.month - 1]}")
-        if emergency(i):
-            out.append(quote(["🟠 <b>График не действует</b> — аварийные отключения"])); continue
+        if emergency(i):                                           # заявленный ДТЕК — без «сейчас / скоро»
+            sl = (sched.get("planned") or {}).get(f"{d:%Y-%m-%d}")
+            out.append(quote(planned_lines(sl)) if sl is not None else
+                       ("<i>График ещё не опубликован</i>" if i else quote(["🟠 <b>График не действует</b> — аварийные отключения"])))
+            continue
         if i == 0:                                                 # главное — крупно
             cur = next(((a, b) for a, b in wins if a <= t < b), None)
             nxt = next(((a, b) for a, b in wins if a > t), None)
@@ -599,7 +620,7 @@ def schedule_text():
         lines.append(f"⏱ Всего без света: <b>{dur(sum(b - a for a, b in wins) / 3600)}</b>")
         out.append(quote(lines))
     out += [x for x in notes() if "аварийные" not in x]
-    out.append(f"<i>{yasno_upd()}</i>")
+    out.append(f"<i>{'Напишу, когда график снова будет действовать · ' if emergency(0) else ''}{yasno_upd()}</i>")
     return "\n".join(out)
 
 def timeline():
