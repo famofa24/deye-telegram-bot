@@ -1212,9 +1212,18 @@ class _TokenSaver:
         except Exception as e:
             log.warning("tuya token: %s", e)
 
+def tuya_subscribe(m):
+    """Подписка MQTT на все устройства (Балкон и Ванная приходят только так). Вызывать под tuya_lock."""
+    for d in m.device_map.values(): d.set_up = True
+    m.refresh_mq()
+    m.mq.add_message_listener(_on_mq)
+
 def tuya_failed(e):
     """Сбой облака Tuya: сбросить менеджер (иначе он держит испорченный токен); если вход слетел — один раз сказать."""
     global _tuya
+    if _tuya is not None and getattr(_tuya, "mq", None):     # старая подписка держит испорченный токен — гасим
+        try: _tuya.mq.stop()
+        except Exception as ex: log.warning("tuya mq stop: %s", ex)
     _tuya = None
     if any(x in str(e) for x in ("sign invalid", "token", "1010", "1004")) and not live.get("tuya_auth_warned"):
         live["tuya_auth_warned"] = True
@@ -1257,8 +1266,7 @@ def tuya_relogin():
         if th and th.is_alive():                                     # поток жив — переподписываемся сразу
             with tuya_lock:
                 m = tuya_mgr(); m.update_device_cache()
-                for d in m.device_map.values(): d.set_up = True
-                m.refresh_mq(); m.mq.add_message_listener(_on_mq)
+                tuya_subscribe(m)
         else:
             live["climate_thread"] = threading.Thread(target=climate_loop, daemon=True); live["climate_thread"].start()
         log.info("tuya: новый вход выполнен")
@@ -1299,9 +1307,7 @@ def climate_loop():
             with tuya_lock:
                 m = tuya_mgr()
                 m.update_device_cache()
-                for d in m.device_map.values(): d.set_up = True
-                m.refresh_mq()
-                m.mq.add_message_listener(_on_mq)
+                tuya_subscribe(m)
             log.info("tuya: подписка на датчики включена"); live.pop("tuya_auth_warned", None)
             break                                       # SharingMQ сам переподключается
         except Exception as e:
@@ -1342,6 +1348,8 @@ def climate_read():
         try:
             m = tuya_mgr()
             m.update_device_cache()
+            if not m.mq:                                   # менеджер пересоздан после сбоя — подписываемся заново
+                tuya_subscribe(m); log.info("tuya: подписка на датчики восстановлена")
             devs = list(m.device_map.values())
         except Exception as e:
             log.warning("tuya cloud: %s %s", type(e).__name__, e)
