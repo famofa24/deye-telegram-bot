@@ -6,7 +6,7 @@
 Проверка графика:    python deye_tg.py --yasno
 Демо всех сообщений: python deye_tg.py --demo
 """
-import calendar, html, io, json, logging, os, re, signal, sqlite3, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+import calendar, html, io, json, logging, math, os, re, signal, sqlite3, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from contextlib import closing
 from collections import deque
 from datetime import datetime, timedelta, time as dtime
@@ -35,6 +35,7 @@ YASNO_URL    = E("YASNO_URL", "https://app.yasno.ua/api/blackout-service/public/
 YASNO_GROUP  = E("YASNO_GROUP", "")              # твоя черга, напр. 3.1 (пусто — без графика)
 YASNO_EVERY  = int(E("YASNO_REFRESH_SEC", "900"))
 MARGIN_MIN   = int(E("CHARGE_MARGIN_MIN", "15")) # запас меньше этого — «впритык»
+CHARGE_MAX_A = int(E("CHARGE_MAX_A", "120"))     # предел тока заряда инвертора (SUN-5K: 120 А)
 YASNO_CACHE  = os.path.join(os.path.dirname(STATE_FILE) or ".", "yasno.json")
 YASNO_LINK   = E("YASNO_LINK", "https://yasno.ua")
 # --- оформление ---
@@ -562,6 +563,52 @@ def charge_forecast(soc, charge_w):
             soc_at = min(100, soc + charge_w * (n[0] - t) / 3600 / BATT_WH * 100)
             verd = verdict(False, "Не успеет до 100%", f"к {tt(n[0])} будет ≈ <u>{min(soc_at, 99):.0f}%</u>")
     return fc, verd + notes()
+
+def next_cut(t):
+    """Ближайшее отключение по графику; в аварийные — по заявленному графику ДТЕК (planned)."""
+    n = next_outage(t)
+    if n or not (emergency(0) or emergency(1)): return n
+    wins = [(at_min(datetime.fromisoformat(ds).date(), a), at_min(datetime.fromisoformat(ds).date(), b))
+            for ds, sl in (sched.get("planned") or {}).items() for a, b in sl]
+    return min((w for w in wins if w[0] > t), default=None)
+
+def charge_advice(d, charge_w):
+    """(начало отключения, текст) — если по графику батарея не успеет зарядиться: сколько ампер поставить
+    с учётом квартиры, бойлера и вводного автомата. None — успевает или считать не по чему."""
+    t, soc = time.time(), d["soc"]
+    n = next_cut(t)
+    if not n or soc >= 95 or charge_w < 50: return None
+    tail = tail_minutes() * 60
+    need = BATT_WH * (95 - soc) / 100                                  # Вт·ч до 95%, дальше «хвост»
+    t95 = t + need / charge_w * 3600                                   # до 95% — полной мощностью
+    soc_at = (soc + charge_w * (n[0] - t) / 3600 / BATT_WH * 100 if n[0] <= t95
+              else min(100, 95 + 5 * (n[0] - t95) / max(tail, 60)))
+    if soc_at >= 98: return None                                       # успевает или впритык — не беспокоим
+    v = max(d.get("batt_v") or 52, 40)
+    now_a = charge_w / v
+    hours = (n[0] - MARGIN_MIN * 60 - tail - t) / 3600
+    need_a = math.ceil(need / hours / v / 5) * 5 if hours > 0.1 else None
+    card = [f"Отключение в <b>{tt(n[0])}</b> · {rel(n[0])}",
+            f"Сейчас <b>{soc}%</b>, заряд {pw(charge_w)} (≈ {now_a:.0f} А) · к отключению будет ≈ <b>{soc_at:.0f}%</b>"]
+    out = [f"⚠️ <b>Батарея не успеет зарядиться до отключения</b> · {tt(t)}", quote(card)]
+    _, bw, apt, _, _ = grid_draw(d)
+    max_a = CHARGE_MAX_A
+    if MAIN_A:                                                         # сколько ещё влезает во вводной автомат
+        max_a = min(max_a, int((MAIN_A * 0.95 * max(d["grid_v"], 1) - apt - bw) / v // 5 * 5))
+    if need_a and need_a <= max_a:
+        out.append(f"💡 Поставьте ток заряда ≈ <b>{need_a} А</b> (≈ {pw(need_a * v)}) — успеет к отключению")
+    elif need_a and need_a <= CHARGE_MAX_A:
+        out.append(f"💡 Нужно ≈ <b>{need_a} А</b>, но больше <b>{max(max_a, 0)} А</b> ставить нельзя — выбьет автомат {MAIN_A:.0f} А"
+                   + (f" (бойлер {pw(bw)}, квартира {pw(apt)}). Выключите бойлер — освободится ≈ {bw / v:.0f} А" if bw else
+                      f" (квартира {pw(apt)})"))
+    else:
+        out.append(f"💡 Поставьте максимум, что позволяет автомат: <b>{max(min(max_a, CHARGE_MAX_A), 0)} А</b> — до 100% всё равно не успеет")
+    if MAIN_A:
+        out.append(f"<i>Учтено: квартира {pw(apt)}" + (f", бойлер {pw(bw)}" if bw else "") + f", автомат {MAIN_A:.0f} А</i>")
+    if next_outage(t) is None:
+        out.append(f"<i>{PLANNED_WARN}</i>")
+    out.append("<i>Ток заряда: на инверторе Battery Setting → Grid Charge, А</i>")
+    return int(n[0]), "\n".join(out)
 
 def outage_forecast(soc, disch_w):
     """(строки прогноза, вердикт): на сколько хватит и дотянет ли до включения."""
@@ -2368,6 +2415,11 @@ def main():
         if st["grid"] is False and off and off.get("mid") and t0 - off_edit >= 60:   # живое «Свет пропал»
             edit(off["mid"], off_live(off["text"], d, avg))
             off_edit = t0
+
+        if st["grid"] and not eta and polls % 30 == 0:            # ~раз в 5 мин: успеет ли зарядиться до отключения
+            adv = charge_advice(d, -avg)
+            if adv and st.get("chg_warn") != adv[0]:              # одно предупреждение на каждое отключение
+                send(adv[1], KB_NOW); st["chg_warn"] = adv[0]; save(st)
 
         polls += 1                                                # ошибки и предупреждения
         if FAULT_EVERY and polls % FAULT_EVERY == 0:
