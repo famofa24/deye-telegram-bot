@@ -395,7 +395,8 @@ def yasno_refresh(force=False):
     """Обновляет график. Возвращает (вид, было, стало), если изменилось на сегодня."""
     global yasno_next_try
     if not YASNO_GROUP or (not force and time.time() < yasno_next_try): return None
-    yasno_next_try = time.time() + YASNO_EVERY
+    h = now().hour                                     # вечером (17:00–01:00) публикуют «завтра» — чаще
+    yasno_next_try = time.time() + (180 if h >= 17 or h < 1 else YASNO_EVERY)
     d_today, d_tom = f"{now().date():%Y-%m-%d}", f"{now().date() + timedelta(days=1):%Y-%m-%d}"
     prim = yas = None
     try: prim = primary_get()
@@ -409,8 +410,9 @@ def yasno_refresh(force=False):
     src = "primary" if prim else "yasno"
     ydays, yupd = yas if yas else ({}, None)
     def day(ds):                                       # окна дня: основной источник, иначе ЯСНО
-        if prim: return prim[0].get(ds)
-        y = ydays.get(ds); return None if not y or y["status"] == "WaitingForSchedule" else y["slots"]
+        if prim and prim[0].get(ds) is not None: return prim[0][ds]
+        y = ydays.get(ds)                              # у основного ещё нет (обычно «завтра») — берём ЯСНО
+        return y["slots"] if y and y["status"] == "ScheduleApplies" else None
     slots, slots_tom = day(d_today), day(d_tom)
     now_em = (ydays.get(d_today) or {}).get("status") == EMERGENCY
     tom_em = (ydays.get(d_tom) or {}).get("status") == EMERGENCY
@@ -448,13 +450,15 @@ def yasno_refresh(force=False):
     elif not now_em: sched.pop("cancelled", None)
     # заявленный график ДТЕК в аварийные дни: только показ, в events (прогнозы, напоминания) не идёт
     planned = {ds: merge(sl) for ds, sl, em in ((d_today, slots, now_em), (d_tom, slots_tom, tom_em)) if em and sl is not None}
+    notify = dict(planned)                             # аварийные дни + «завтра» в обычном режиме
+    if not tom_em and slots_tom is not None: notify[d_tom] = merge(slots_tom)
     sent = {k: v for k, v in (sched.get("planned_sent") or {}).items() if k >= d_today}
-    for ds, sl in planned.items():
+    for ds, sl in notify.items():
         if sent.get(ds) == sl: continue
         if ds == d_today and ds not in sent:           # сегодняшний при входе в аварийные — уже в «График не действует»
             sent[ds] = sl; continue
         try:
-            send(planned_text(ds, sl, ds in sent), KB_SCHED)
+            send(planned_text(ds, sl, ds in sent, warn=ds in planned), KB_SCHED)
             sent[ds] = sl
         except Exception as e:
             log.warning("planned: %s", e)
@@ -474,11 +478,11 @@ def planned_lines(slots):
     return ([f"⚫️ {hhmm(a)}–{'24:00' if b >= 1440 else hhmm(b)}" for a, b in slots] +
             [f"⏱ Всего без света: <b>{dur(sum(b - a for a, b in slots) / 60)}</b>"]) if slots else ["✅ Отключений нет"]
 
-def planned_text(ds, slots, changed):
+def planned_text(ds, slots, changed, warn=True):
     d = datetime.fromisoformat(ds).date()
     day = "сегодня" if d == now().date() else "завтра" if d == now().date() + timedelta(days=1) else f"{d:%d.%m}"
-    head = f"📅 <b>График ДТЕК на {day} {'изменился' if changed else 'опубликован'}</b> · {d.day} {MONTHS_GEN[d.month - 1]}"
-    return "\n".join([head, quote(planned_lines(slots)), f"<i>{PLANNED_WARN}</i>"])
+    head = f"📅 <b>График{' ДТЕК' if warn else ''} на {day} {'изменился' if changed else 'опубликован'}</b> · {d.day} {MONTHS_GEN[d.month - 1]}"
+    return "\n".join([head, quote(planned_lines(slots))] + ([f"<i>{PLANNED_WARN}</i>"] if warn else []))
 
 def emergency(day_offset=0):
     return sched.get("status" if day_offset == 0 else "status_tomorrow") == EMERGENCY
