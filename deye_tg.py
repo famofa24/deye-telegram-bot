@@ -176,9 +176,15 @@ def boiler_cloud(on=None):
         log.warning("boiler cloud: %s %s", type(e).__name__, e)
         return None
 
+def no_grid():
+    """Света нет по свежим данным инвертора (бойлер мимо инвертора — без сети греть не может)."""
+    d = live.get("d")
+    return bool(d) and d["grid_v"] < GRID_V_MIN and time.time() - (live.get("t") or 0) < 120
+
 def boiler_state():
     """(включён, мощность Вт | None) или None, если розетка не отвечает ни локально, ни через облако."""
     if not BOILER_ID: return None
+    if no_grid(): return None                     # облако Tuya ещё 1–2 мин отдаёт последнее «вкл · 1,3 кВт»
     global _boiler
     with boiler_lock:
         try:
@@ -230,8 +236,7 @@ def boiler_set(on):
 
 def boiler_off_text():
     """Как назвать молчащую розетку: света нет — значит, обесточена (бойлер подключён мимо инвертора)."""
-    d = live.get("d")
-    return "обесточен — света нет" if d and d["grid_v"] < GRID_V_MIN else "нет связи с розеткой"
+    return "без света" if no_grid() else "нет связи с розеткой"
 
 def boiler_line(ok, on):
     if ok is None: return []
@@ -1207,7 +1212,7 @@ def boiler_text(period):
     title = {"d": "сегодня", "y": f"вчера, {start_day.day} {MONTHS_GEN[start_day.month - 1]}", "w": f"7 дней · {start_day:%d.%m}–{today:%d.%m}",
              "m": f"{MONTHS[today.month - 1]} {today.year}"}[period]
     b = live.get("boiler")
-    now_line = (("🔌 " if "обесточен" in boiler_off_text() else "⚠️ ") + boiler_off_text() if not b else "⏸ розетка выключена" if not b[0] else
+    now_line = (("🔌 " if no_grid() else "⚠️ ") + boiler_off_text() if not b else "⏸ розетка выключена" if not b[0] else
                 f"🔥 греет <b>{pw(b[1])}</b>" if b[1] and b[1] >= 30 else "✅ вода нагрета, не греет")
     if b and live.get("boiler_src") == "cloud": now_line += " · <i>через облако</i>"
     n_days = 1 if period == "y" else (today - start_day).days + 1
@@ -2238,8 +2243,8 @@ def boiler_loop():
             b = live.get("boiler")
         elif b and want is not None:
             live.pop("boiler_want", None)
-        if b:
-            try: boiler_add(b)
+        if b or no_grid():                                            # без света — 0, чтобы не тянуть прошлую мощность
+            try: boiler_add(b or (False, 0))
             except Exception as e: log.warning("boiler history: %s", e)
         time.sleep(30)
 
