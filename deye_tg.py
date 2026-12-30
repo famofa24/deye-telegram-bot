@@ -415,7 +415,9 @@ def yasno_refresh(force=False):
     src = "primary" if prim else "yasno"
     ydays, yupd = yas if yas else ({}, None)
     def day(ds):                                       # окна дня: основной источник, иначе ЯСНО
-        if prim and prim[0].get(ds) is not None: return prim[0][ds]
+        p = prim[0].get(ds) if prim else None
+        if p == [] and prim[1] and ds > prim[1][:10]: p = None   # [] на дату после обновления — заглушка, не «отключений нет»
+        if p is not None: return p
         y = ydays.get(ds)                              # у основного ещё нет (обычно «завтра») — берём ЯСНО
         return y["slots"] if y and y["status"] == "ScheduleApplies" else None
     slots, slots_tom = day(d_today), day(d_tom)
