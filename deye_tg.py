@@ -451,7 +451,8 @@ def yasno_refresh(force=False):
     was_em = sched.get("status") == EMERGENCY
     if prev and (prev.get("date") or "")[:10] == d_today:
         if not was_em and now_em: changed = ("emergency", prev.get("slots") or cur, [])
-        elif was_em and not now_em: changed = ("back", [], cur)
+        elif was_em and not now_em: changed = ("back", [], slots)    # slots None — график ещё не опубликован
+        elif not now_em and slots is not None and prev.get("known") is False: changed = ("published", [], cur)
         elif not now_em and prev.get("slots") != cur and slots is not None: changed = ("slots", prev.get("slots") or [], cur)
     if now_em and cur: sched["cancelled"] = {"date": d_today, "slots": cur}       # отменённый (настоящий) график
     elif not now_em: sched.pop("cancelled", None)
@@ -474,7 +475,7 @@ def yasno_refresh(force=False):
     sched.update(events=merged, status=status, ok_at=time.time(), src=src,
                  status_tomorrow=EMERGENCY if tom_em else ("ScheduleApplies" if slots_tom is not None else "WaitingForSchedule"),
                  tomorrow_known=slots_tom is not None or tom_em, updated=prim[1] if prim else yupd,
-                 today={"date": d_today, "slots": cur})
+                 today={"date": d_today, "slots": cur, "known": slots is not None})
     with open(YASNO_CACHE, "w") as f: json.dump(sched, f)
     return changed
 
@@ -1791,6 +1792,8 @@ def sched_change_text(kind, old, new):
         card = ["🟠 <b>График не действует</b> — аварийные отключения"] + ([f"Было по графику: <s>{fmt(old)}</s>"] if old else [])
         return "\n".join([f"📅 <b>График на сегодня</b> · {tt(t)}", quote(card),
                           f"<i>Напишу, когда график вернётся · {yasno_upd()}</i>"])
+    if kind == "published":
+        return planned_text(f"{now().date():%Y-%m-%d}", new, False, warn=False)
     if kind == "back":
         wins = [w for w in day_windows(now().date()) if w[1] > t]
         card = ["🟢 <b>Отключения снова по графику</b>"]
@@ -1798,8 +1801,8 @@ def sched_change_text(kind, old, new):
             card.append(f"Ближайшее: <b>{tt(wins[0][0])}–{tt(wins[0][1], 't')}</b> · {rel(wins[0][0])}")
             if len(wins) > 1: card.append("Потом: " + ", ".join(f"{tt(a)}–{tt(b, 't')}" for a, b in wins[1:]))
             card.append(f"Всего без света: <b>{dur(sum(b - a for a, b in day_windows(now().date())) / 3600)}</b>")
-        else:
-            card.append("✅ Сегодня больше отключений нет")
+        elif new is None:
+            card.append("График на сегодня ещё не опубликован — пришлю, когда появится")
         return "\n".join([f"📅 <b>График на сегодня</b> · {tt(t)}", quote(card), f"<i>{yasno_upd()}</i>"])
     out = [f"📅 <b>График на сегодня изменился</b> · {tt(t)}",
            quote([f"Было: <s>{fmt(old)}</s>", f"Стало: <b>{fmt(new)}</b>"])]
